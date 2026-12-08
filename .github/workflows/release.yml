@@ -28,6 +28,9 @@ jobs:
           - platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             label: linux-x64
+            # screenshots 0.8.10's Wayland DBus calls rely on pre-1.100
+            # never-type fallback. Keep this until replacing that dependency.
+            rust: '1.99.0'
 
     runs-on: ${{ matrix.platform }}
 
@@ -41,8 +44,9 @@ jobs:
           node-version: '24'
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.rust || 'stable' }}
           targets: ${{ matrix.target }}
 
       - name: Install Linux dependencies
