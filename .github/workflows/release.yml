@@ -2,11 +2,13 @@ name: Build & Release
 
 on:
   push:
+    branches:
+      - 'build/glance-*'
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,10 +19,10 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             label: windows-x64
-          - platform: macos-latest
+          - platform: macos-15
             target: aarch64-apple-darwin
             label: macos-arm64
-          - platform: macos-latest
+          - platform: macos-15-intel
             target: x86_64-apple-darwin
             label: macos-x64
           - platform: ubuntu-22.04
@@ -31,6 +33,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -41,13 +49,12 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
-
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2"
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libxcb1-dev libxrandr-dev libfuse2
 
       - name: Build
-        run: cargo tauri build --target ${{ matrix.target }}
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ startsWith(matrix.platform, 'macos') && '-' || '' }}
+        run: npx --yes --package @tauri-apps/cli@2.13.0 tauri build --target ${{ matrix.target }}
 
       - name: Package portable Windows ZIP
         if: matrix.label == 'windows-x64'
@@ -66,32 +73,34 @@ jobs:
           '@ | Set-Content -Encoding utf8 (Join-Path $portableDir 'README.txt')
           Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath 'Glance-windows-x64-portable.zip' -Force
 
-      - name: Force Ad-hoc signing (macOS only)
+      - name: Verify and package macOS app
         if: startsWith(matrix.platform, 'macos')
         run: |
-          # Use force ad-hoc signing to ensure the bundle is structurally valid on ARM64
-          find src-tauri/target/${{ matrix.target }}/release/bundle/macos -name "*.app" -exec codesign --force --deep --sign - {} \;
-          # Create a ZIP as a more reliable alternative for unsigned apps
           cd src-tauri/target/${{ matrix.target }}/release/bundle/macos
-          zip -r "$GITHUB_WORKSPACE/glance-${{ matrix.label }}.zip" Glance.app
+          codesign --verify --deep --strict Glance.app
+          file Glance.app/Contents/MacOS/glance
+          ditto -c -k --sequesterRsrc --keepParent Glance.app "$GITHUB_WORKSPACE/glance-${{ matrix.label }}.zip"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: glance-${{ matrix.label }}
+          if-no-files-found: error
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             Glance-windows-x64-portable.zip
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             glance-${{ matrix.label }}.zip
-            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
 
   release:
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

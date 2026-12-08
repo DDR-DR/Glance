@@ -2,6 +2,7 @@ import { focusTextInputIfAllowed } from "./focus-helpers.mjs";
 import { shouldTranslateOnInput, shouldTranslateOnEnter } from "./ime-guards.mjs";
 import { canRetranslateNow } from "./retranslate.mjs";
 import { isNewerVersion } from "./version.mjs";
+import { settingsWindowTarget } from "./window-resize.mjs";
 
 const LANGUAGES = [
   { value: "auto", label: "自动检测" },
@@ -158,11 +159,11 @@ function settingsHeight() {
     // top-level blocks, plus the app container padding.
     const total =
       header.offsetHeight +
-      textBlock.offsetHeight +
+      (parseFloat(getComputedStyle(textBlock).minHeight) || 0) +
       panelContent +
       appGap * 2 +
       appPadding;
-    const measured = Math.ceil(total) + 2;
+    const measured = Math.ceil(total);
     if (measured > 0) return measured;
   }
   // Fallback estimate.
@@ -170,6 +171,30 @@ function settingsHeight() {
   if (state.settings?.textTranslateEngine === "llm") h += 200;
   if (state.settings?.proxyMode === "custom") h += 56;
   return h;
+}
+
+let settingsResizeQueue = Promise.resolve();
+
+function resizeForSettings() {
+  settingsResizeQueue = settingsResizeQueue.then(async () => {
+    const panelOpen = state.settingsOpen;
+    const current = window.innerHeight;
+    const required = panelOpen ? settingsHeight() : 0;
+    const target = settingsWindowTarget(
+      current, required, state.settingsAddedHeight, state.settingsOpenedHeight
+    );
+    if (!panelOpen) {
+      state.settingsAddedHeight = 0;
+      state.settingsOpenedHeight = 0;
+    }
+    if (target === null || !invoke) return;
+
+    const resized = await invoke("resize_main_window", { height: target });
+    if (resized && panelOpen) {
+      if (!state.settingsAddedHeight) state.settingsOpenedHeight = current;
+      state.settingsAddedHeight += target - current;
+    }
+  }).catch(err => console.warn("Unable to resize Glance settings window", err));
 }
 
 let debounceTimer = null;
@@ -181,10 +206,6 @@ let translateSeq = 0;
 function clearTranslationTimer() {
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = null;
-}
-
-function cancelPendingTranslation() {
-  clearTranslationTimer();
 }
 
 function invalidateTranslation() {
@@ -240,7 +261,10 @@ function debouncedTranslate(side) {
 // translate_text gets the languages as arguments, but the engine itself is read
 // from the saved settings by the Rust side, so the write has to land first.
 async function retranslateNow({ awaitPersisted = false } = {}) {
-  cancelPendingTranslation();
+  invalidateTranslation();
+  const revision = translateSeq;
+  state.textLoading = false;
+  updateSides();
   const s = state.settings;
   if (!s) return;
 
@@ -258,11 +282,11 @@ async function retranslateNow({ awaitPersisted = false } = {}) {
     } catch (err) {
       // The backend still has the old configuration, so do not issue a request
       // that would appear successful while using stale settings.
-      translateSeq++;
       return;
     }
   }
 
+  if (revision !== translateSeq) return;
   if (!canRetranslateNow({
     inputText,
     engine: s.textTranslateEngine,
@@ -270,7 +294,7 @@ async function retranslateNow({ awaitPersisted = false } = {}) {
   })) {
     // Keep the previous readable result, but prevent an older request from
     // committing after the user switched to an option that cannot translate.
-    translateSeq++;
+    updateSides();
     return;
   }
   await translateText(side);
@@ -298,6 +322,8 @@ const state = {
   ttsPlaying: false,
   hotkeyRecording: false,
   settingsOpen: false,
+  settingsAddedHeight: 0,
+  settingsOpenedHeight: 0,
   textHistoryCache: []
 };
 
@@ -352,22 +378,6 @@ function escapeHtml(v) {
     .replaceAll('"',"&quot;").replaceAll("'","&#39;");
 }
 
-// 粘贴：严格按“粘到哪一侧，哪一侧就是源”的语义处理，不做方向猜测。
-// 方向规则：左侧输入 → 左侧为源，右侧输出 {toLang} 译文；
-//           右侧输入 → 右侧为源，左侧输出 {fromLang} 译文。
-// 语言错配/混合文本由 LLM 提示词硬规则兜底，不再做前端方向纠正。
-function handlePaste(side, input) {
-  // Run after the browser's default paste so we read the complete textarea
-  // value, including text before/after the insertion point.
-  setTimeout(() => {
-    const value = input.value;
-    if (side === "left") state.leftText = value;
-    else state.rightText = value;
-    state.activeSide = side;
-    translateText(side);
-  }, 0);
-}
-
 function bindTranslationInput(input, side) {
   let composing = false;
   const writeState = () => {
@@ -376,24 +386,31 @@ function bindTranslationInput(input, side) {
     state.activeSide = side;
   };
 
-  input.addEventListener("compositionstart", () => { composing = true; });
+  input.addEventListener("compositionstart", () => {
+    if (input.readOnly) return;
+    composing = true;
+    invalidateTranslation();
+    state.textLoading = false;
+  });
   input.addEventListener("compositionend", () => {
     composing = false;
+    if (input.readOnly) return;
     writeState();
     debouncedTranslate(side);
   });
   input.addEventListener("input", event => {
+    if (input.readOnly || !shouldTranslateOnInput(event, composing)) return;
     writeState();
-    if (!shouldTranslateOnInput(event, composing)) return;
-    debouncedTranslate(side);
+    // The input event sees the full value after the browser inserts the paste.
+    if (event.inputType === "insertFromPaste") translateText(side);
+    else debouncedTranslate(side);
   });
   input.addEventListener("keydown", event => {
-    if (!shouldTranslateOnEnter(event, composing)) return;
+    if (input.readOnly || !shouldTranslateOnEnter(event, composing)) return;
     event.preventDefault();
     writeState();
     translateText(side);
   });
-  input.addEventListener("paste", () => handlePaste(side, input));
 }
 
 async function settingsChangedAndRetranslate() {
@@ -446,8 +463,9 @@ function swapLanguages() {
   const nextTo = from === "auto" ? fallbackTargetLang(nextFrom) : from;
   state.settings.fromLang = nextFrom;
   state.settings.toLang = nextTo;
-  [state.leftText, state.rightText] = [state.rightText, state.leftText];
-  state.activeSide = "left";
+  // Keep the original text in its input pane when reversing direction.
+  if (state.activeSide === "right") state.leftText = "";
+  else state.rightText = "";
   refreshLangSelects();
   updateSides();
   // The engine reads its configuration from persisted settings; keep the same
@@ -502,7 +520,16 @@ async function ensureTauriApi() {
 }
 
 async function loadSettings() { state.settings = await invoke("load_settings"); }
-async function saveSettings() { state.settings = await invoke("save_settings", { settings: state.settings }); }
+
+let settingsSaveQueue = Promise.resolve();
+
+function saveSettings() {
+  const settings = structuredClone(state.settings);
+  const saved = settingsSaveQueue.then(() => invoke("save_settings", { settings }));
+  // Keep later saves ordered after a failed write, while reporting it to the caller.
+  settingsSaveQueue = saved.catch(() => {});
+  return saved;
+}
 
 // 更新检查：只查 GitHub Releases 的最新 tag，比当前版本新才把按钮换成「打开下载页」。
 // 版本比较在 ui/version.mjs（有单测）。打开动作走 Rust 的 open_release_page，它不收
@@ -897,11 +924,7 @@ function renderMain() {
     panel.style.display = state.settingsOpen ? "" : "none";
     document.querySelector(".bento-app")?.classList.toggle("settings-open", state.settingsOpen);
     btn.classList.toggle("open", state.settingsOpen);
-    if (state.settingsOpen) {
-      invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
-    } else {
-      invoke?.("resize_main_window", { height: 400 }).catch(() => {});
-    }
+    resizeForSettings();
   });
 
   document.querySelector("#autostart").addEventListener("click", e => {
@@ -945,7 +968,7 @@ function renderMain() {
       // Resize window only while the settings panel is open; otherwise keep the
       // compact translation view unchanged.
       if (state.settingsOpen) {
-        invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
+        resizeForSettings();
       }
     });
   });
@@ -961,7 +984,7 @@ function renderMain() {
       if (customRow) customRow.style.display = newMode === "custom" ? "" : "none";
       settingsChangedAndRetranslate().catch(() => {});
       if (state.settingsOpen) {
-        invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
+        resizeForSettings();
       }
     });
   });
@@ -1048,7 +1071,7 @@ function renderMain() {
       body.style.display = expanded ? "none" : "";
       header.querySelector(".section-arrow").textContent = expanded ? "▸" : "▾";
       if (state.settingsOpen) {
-        invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
+        resizeForSettings();
       }
     });
   });
@@ -1063,7 +1086,7 @@ function renderMain() {
     box.style.display = expanded ? "none" : "";
     btn.textContent = expanded ? "展开" : "收起";
     if (state.settingsOpen) {
-      invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
+      resizeForSettings();
     }
   });
   const maxTokensInput = document.querySelector("#llm-max-tokens");
@@ -1138,7 +1161,7 @@ function renderMain() {
       list.style.display = "";
       btn.textContent = "收起";
       if (state.settingsOpen) {
-        invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
+        resizeForSettings();
       }
     }).catch(() => {});
   });
@@ -1342,6 +1365,8 @@ async function translateText(side) {
   }
 
   try {
+    await settingsSaveQueue;
+    if (!isCurrentTranslation(seq, side, contextKey)) return;
     const r = await invoke("translate_text", {
       text,
       fromLang,
@@ -1581,7 +1606,6 @@ async function boot() {
     state.status = `设置加载失败，已使用默认配置: ${err instanceof Error ? err.message : String(err)}`;
     state.statusType = "error";
   }
-  invoke?.("resize_main_window", { height: 400 }).catch(() => {});
   renderMain();
 }
 

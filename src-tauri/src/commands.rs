@@ -566,8 +566,14 @@ pub async fn set_pin_on_top(app: AppHandle, pinned: bool) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub async fn resize_main_window(app: AppHandle, height: f64) -> AppResult<()> {
+pub async fn resize_main_window(app: AppHandle, height: f64) -> AppResult<bool> {
+    if !height.is_finite() || height <= 0.0 {
+        return Ok(false);
+    }
     if let Some(w) = app.get_webview_window("main") {
+        if w.is_maximized()? {
+            return Ok(false);
+        }
         use tauri::LogicalSize;
         // Preserve the user's current (possibly manually-resized) width and only
         // adjust the height for the settings panel. Fall back to WIN_WIDTH if the
@@ -578,9 +584,10 @@ pub async fn resize_main_window(app: AppHandle, height: f64) -> AppResult<()> {
             .and_then(|physical| w.scale_factor().ok().map(|s| physical.width as f64 / s))
             .filter(|w| *w > 0.0)
             .unwrap_or(WIN_WIDTH);
-        let _ = w.set_size(LogicalSize::new(width, height));
+        w.set_size(LogicalSize::new(width, height))?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[tauri::command]
