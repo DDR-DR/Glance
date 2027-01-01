@@ -2,18 +2,9 @@
 use screenshots::Screen as CaptureScreen;
 
 #[cfg(target_os = "macos")]
-use std::{
-    fs,
-    io::Cursor,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs,process::Command};
 
 use crate::error::{AppError, AppResult};
-
-#[cfg(target_os = "macos")]
-const DEBUG_CAPTURE_DIR: &str = "/tmp/glance-debug/latest";
 
 /// Monitor info returned by find_cursor_monitor / find_primary_screen.
 #[derive(Clone, Copy)]
@@ -962,7 +953,8 @@ mod tests {
 #[cfg(target_os = "macos")]
 fn capture_screen_with_preview_macos(display_id: u32) -> AppResult<CapturedScreenImage> {
     let started = std::time::Instant::now();
-    let capture_path = temp_capture_path("jpg");
+    let scratch = tempfile::Builder::new().prefix("glance-").tempdir()?;
+    let capture_path = scratch.path().join("capture.jpg");
 
     let display_number = screencapture_display_number(display_id)?;
     let display_number_str = display_number.to_string();
@@ -1003,12 +995,6 @@ fn capture_screen_with_preview_macos(display_id: u32) -> AppResult<CapturedScree
 
     let w = image.width();
     let h = image.height();
-    if should_write_debug_capture_images() {
-        debug_write_bytes("01_screencapture.jpg", &jpeg_bytes);
-        if let Ok(png_bytes) = encode_rgba_png(image.clone()) {
-            debug_write_bytes("01_screencapture.png", &png_bytes);
-        }
-    }
     let rgba_bytes = image.into_raw();
     debug_log(format!(
         "[capture] screencapture -> {}x{} rgba_bytes={}",
@@ -1036,7 +1022,8 @@ fn capture_screen_with_preview_macos(display_id: u32) -> AppResult<CapturedScree
 #[cfg(target_os = "macos")]
 fn capture_interactive_region_macos() -> AppResult<Option<InteractiveCaptureImage>> {
     let started = std::time::Instant::now();
-    let capture_path = temp_capture_path("png");
+    let scratch = tempfile::Builder::new().prefix("glance-").tempdir()?;
+    let capture_path = scratch.path().join("capture.png");
 
     let output = Command::new("screencapture")
         .args([
@@ -1113,69 +1100,9 @@ fn capture_interactive_region_macos() -> AppResult<Option<InteractiveCaptureImag
     }))
 }
 
-// ── Debug helpers (macOS) ─────────────────────────────────────────────────────
-
-#[cfg(target_os = "macos")]
-pub fn debug_reset_dir() -> AppResult<PathBuf> {
-    let dir = PathBuf::from(DEBUG_CAPTURE_DIR);
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
-    }
-    fs::create_dir_all(&dir).map_err(|e| {
-        AppError::Capture(format!(
-            "failed to create debug dir {DEBUG_CAPTURE_DIR}: {e}"
-        ))
-    })?;
-    Ok(dir)
-}
-
-#[cfg(target_os = "macos")]
-pub fn debug_dir() -> PathBuf {
-    PathBuf::from(DEBUG_CAPTURE_DIR)
-}
-
+// Normal captures never retain an image or a fixed-path debug file. The
+// explicit command-line self-tests have their own output directories.
 #[cfg(target_os = "macos")]
 pub fn debug_log(message: impl AsRef<str>) {
-    let dir = PathBuf::from(DEBUG_CAPTURE_DIR);
-    let _ = fs::create_dir_all(&dir);
-    let log_path = dir.join("capture.log");
-    let line = format!("{}\n", message.as_ref());
-    use std::io::Write;
-    if let Ok(mut file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn debug_write_bytes(file_name: &str, bytes: &[u8]) {
-    let dir = PathBuf::from(DEBUG_CAPTURE_DIR);
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(dir.join(file_name), bytes);
-}
-
-#[cfg(target_os = "macos")]
-fn should_write_debug_capture_images() -> bool {
-    std::env::var_os("GLANCE_CAPTURE_DEBUG_IMAGES").is_some()
-}
-
-#[cfg(target_os = "macos")]
-fn temp_capture_path(ext: &str) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    PathBuf::from(format!("/private/tmp/glance-capture-{ts}.{ext}"))
-}
-
-#[cfg(target_os = "macos")]
-fn encode_rgba_png(image: image::RgbaImage) -> AppResult<Vec<u8>> {
-    let mut bytes = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
-        .map_err(|e| AppError::Capture(format!("debug png encode failed: {e}")))?;
-    Ok(bytes)
+    tracing::debug!("{}",message.as_ref());
 }

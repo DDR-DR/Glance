@@ -10,134 +10,52 @@
 //! plaintext behavior until a platform secret store is added.
 
 #[cfg(target_os = "macos")]
-const MACOS_KEYCHAIN_MARKER: &str = "keychain:v1";
-#[cfg(target_os = "macos")]
-const MACOS_KEYCHAIN_SERVICE: &str = "com.harukaon.glance.llm-api-key";
-#[cfg(target_os = "macos")]
-const MACOS_KEYCHAIN_ACCOUNT: &str = "default";
-
-/// Protect a plaintext secret for storage. Windows uses DPAPI and macOS uses
-/// the login Keychain. If the platform store is unavailable, the value stays
-/// in the legacy plaintext format so saving settings does not destroy it.
-pub fn encrypt(value: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        if value.is_empty() {
-            delete_macos_keychain();
-            return String::new();
+pub fn save_key(service: &str, value: &str) -> crate::error::AppResult<String> {
+    use security_framework::passwords::{delete_generic_password, set_generic_password};
+    if value.is_empty() {
+        match delete_generic_password(service, "default") {
+            Ok(()) => (),
+            Err(e) if e.code() == -25300 => (), // errSecItemNotFound
+            Err(_) => {
+                return Err(crate::error::AppError::User(
+                    "无法更新钥匙串，请检查访问权限".into(),
+                ))
+            }
         }
-        if store_macos_keychain(value) {
-            return MACOS_KEYCHAIN_MARKER.to_string();
-        }
-        tracing::warn!("macOS Keychain write failed; keeping legacy settings storage");
+        return Ok(String::new());
     }
+    set_generic_password(service, "default", value.as_bytes())
+        .map_err(|_| crate::error::AppError::User("无法写入钥匙串，API Key 未保存".into()))?;
+    Ok("keychain:v1".into())
+}
 
+#[cfg(target_os = "macos")]
+pub fn load_key(service: &str, stored: &str) -> Option<String> {
+    if stored != "keychain:v1" {
+        return Some(stored.to_owned());
+    }
+    let bytes = security_framework::passwords::get_generic_password(service, "default").ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn save_key(_service: &str, value: &str) -> crate::error::AppResult<String> {
     #[cfg(target_os = "windows")]
-    {
-        if !value.is_empty() {
-            if let Some(enc) = encrypt_windows(value) {
-                return format!("enc:v1:{enc}");
-            }
+    if !value.is_empty() {
+        if let Some(enc) = encrypt_windows(value) {
+            return Ok(format!("enc:v1:{enc}"));
         }
     }
-    value.to_string()
+    Ok(value.to_owned())
 }
 
-/// Load a stored secret. Values without a platform marker/prefix are returned
-/// as-is for backward compatibility with legacy plaintext settings.
-pub fn decrypt(stored: &str) -> String {
-    #[cfg(target_os = "macos")]
-    if stored == MACOS_KEYCHAIN_MARKER {
-        return load_macos_keychain().unwrap_or_else(|| {
-            tracing::warn!("macOS Keychain item is unavailable");
-            String::new()
-        });
+#[cfg(not(target_os = "macos"))]
+pub fn load_key(_service: &str, stored: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    if let Some(b64) = stored.strip_prefix("enc:v1:") {
+        return decrypt_windows(b64);
     }
-
-    if stored.starts_with("enc:v1:") {
-        #[cfg(target_os = "windows")]
-        {
-            let b64 = stored.trim_start_matches("enc:v1:");
-            if let Some(plain) = decrypt_windows(b64) {
-                return plain;
-            }
-        }
-        // Encrypted value but no decryptor available: return as-is rather
-        // than corrupting the secret.
-        return stored.to_string();
-    }
-    stored.to_string()
-}
-
-#[cfg(target_os = "macos")]
-fn store_macos_keychain(value: &str) -> bool {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let mut child = match Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-a",
-            MACOS_KEYCHAIN_ACCOUNT,
-            "-s",
-            MACOS_KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    // `security ... -w` prompts twice when creating and accepts the same input
-    // when updating. Stdin keeps the secret out of the process argument list.
-    if let Some(mut stdin) = child.stdin.take() {
-        if writeln!(stdin, "{value}").is_err() || writeln!(stdin, "{value}").is_err() {
-            let _ = child.kill();
-            return false;
-        }
-    }
-    child.wait().map(|status| status.success()).unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
-fn load_macos_keychain() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-a",
-            MACOS_KEYCHAIN_ACCOUNT,
-            "-s",
-            MACOS_KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()
-        .map(|value| value.trim_end_matches(&['\r', '\n'][..]).to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn delete_macos_keychain() {
-    let _ = std::process::Command::new("/usr/bin/security")
-        .args([
-            "delete-generic-password",
-            "-a",
-            MACOS_KEYCHAIN_ACCOUNT,
-            "-s",
-            MACOS_KEYCHAIN_SERVICE,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    Some(stored.to_owned())
 }
 
 #[cfg(target_os = "windows")]

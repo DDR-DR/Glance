@@ -1,6 +1,6 @@
 [package]
 name = "glance"
-version = "0.2.35"
+version = "0.2.36"
 edition = "2021"
 description = "Quick screen capture & translation"
 
@@ -9,6 +9,7 @@ tauri-build = { version = "2.0.1", features = [] }
 
 [dependencies]
 arboard = "3"
+tempfile = "3"
 base64 = "0.22.1"
 chrono = { version = "0.4.40", features = ["serde"] }
 hmac = "0.12"
@@ -35,6 +36,7 @@ uuid = { version = "1.12.1", features = ["serde", "v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"
+security-framework = "3"
 objc2-app-kit = { version = "0.2.2", features = ["NSWindow", "NSEvent"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

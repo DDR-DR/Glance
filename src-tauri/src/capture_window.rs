@@ -33,6 +33,7 @@ pub enum CaptureCommand {
     },
     /// Show a spinning loader over the current selection while API call is in progress.
     ShowLoading,
+    HideLoading,
     /// Close the current capture window.
     Close,
 }
@@ -495,6 +496,10 @@ impl ApplicationHandler<CaptureCommand> for CaptureHandler {
             } => {
                 use winit::keyboard::{KeyCode, PhysicalKey};
                 if key_event.state == ElementState::Pressed {
+                    if !key_event.repeat && !session.loading && session.result.is_none()
+                        && matches!(key_event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)) {
+                        finish_selection(session);
+                    }
                     if let PhysicalKey::Code(KeyCode::Escape) = key_event.physical_key {
                         let _ = session.event_tx.send(CaptureEvent::Cancelled);
                         self.close_window();
@@ -602,6 +607,13 @@ impl ApplicationHandler<CaptureCommand> for CaptureHandler {
                 }
             }
 
+            CaptureCommand::HideLoading => {
+                if let HandlerState::Selecting(session) = &mut self.state {
+                    session.loading = false;
+                    session.loading_start = None;
+                    session.window.request_redraw();
+                }
+            }
             CaptureCommand::Close => {
                 if let HandlerState::Selecting(session) = &mut self.state {
                     let _ = session.event_tx.send(CaptureEvent::Cancelled);

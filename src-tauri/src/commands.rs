@@ -8,7 +8,6 @@ use tauri::{
     WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::app_state::SharedState;
 use crate::capture;
@@ -40,30 +39,7 @@ pub async fn save_settings(
     state: State<'_, SharedState>,
     settings: TranslatorSettings,
 ) -> AppResult<TranslatorSettings> {
-    let old = state.settings.read().await.clone();
-    state.config_store.save_settings(&settings).await?;
-    *state.settings.write().await = settings.clone();
-
-    if settings.autostart != old.autostart {
-        apply_autostart(&app, settings.autostart);
-    }
-    if settings.hotkey != old.hotkey {
-        unregister_hotkey(&app, &old.hotkey);
-        apply_hotkey(&app, &settings.hotkey);
-    }
-    if settings.popup_shortcut != old.popup_shortcut {
-        if let Some(ref old_shortcut) = old.popup_shortcut {
-            unregister_hotkey(&app, old_shortcut);
-        }
-        if let Some(ref new_shortcut) = settings.popup_shortcut {
-            apply_popup_shortcut(&app, new_shortcut);
-        }
-    }
-    if settings.copy_hotkey != old.copy_hotkey {
-        unregister_copy_hotkey(&app, &old.copy_hotkey);
-        apply_copy_hotkey(&app, &settings.copy_hotkey);
-    }
-
+    crate::shortcuts::save(&app, state.inner(), &settings).await?;
     Ok(settings)
 }
 
@@ -75,96 +51,6 @@ pub fn apply_autostart(app: &AppHandle, enable: bool) {
         }
     } else if let Err(e) = manager.disable() {
         tracing::warn!("autostart disable failed: {e}");
-    }
-}
-
-pub fn apply_hotkey(app: &AppHandle, hotkey: &str) {
-    if hotkey.is_empty() {
-        return;
-    }
-    tracing::info!("registering global shortcut: '{hotkey}'");
-    let app_clone = app.clone();
-    if let Err(e) = app
-        .global_shortcut()
-        .on_shortcut(hotkey, move |_app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let app2 = app_clone.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state: State<'_, SharedState> = app2.state();
-                    let _ = crate::commands::toggle_capture(
-                        app2.clone(),
-                        state,
-                        CaptureMode::Translate,
-                    )
-                    .await;
-                });
-            }
-        })
-    {
-        tracing::warn!("global shortcut register failed for '{hotkey}': {e}");
-    }
-}
-
-fn unregister_hotkey(app: &AppHandle, hotkey: &str) {
-    if hotkey.is_empty() {
-        return;
-    }
-    if let Err(e) = app.global_shortcut().unregister(hotkey) {
-        tracing::warn!("global shortcut unregister failed for '{hotkey}': {e}");
-    }
-}
-
-pub fn apply_popup_shortcut(app: &AppHandle, shortcut: &str) {
-    if shortcut.is_empty() {
-        return;
-    }
-    tracing::info!("registering popup shortcut: '{shortcut}'");
-    let app_clone = app.clone();
-    if let Err(e) = app
-        .global_shortcut()
-        .on_shortcut(shortcut, move |_app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let app2 = app_clone.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = toggle_main_window_from_popup_shortcut(&app2);
-                });
-            }
-        })
-    {
-        tracing::warn!("popup shortcut register failed for '{shortcut}': {e}");
-    }
-}
-
-pub fn apply_copy_hotkey(app: &AppHandle, hotkey: &str) {
-    if hotkey.is_empty() {
-        return;
-    }
-    tracing::info!("registering copy shortcut: '{hotkey}'");
-    let app_clone = app.clone();
-    if let Err(e) = app
-        .global_shortcut()
-        .on_shortcut(hotkey, move |_app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let app2 = app_clone.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state: State<'_, SharedState> = app2.state();
-                    let _ =
-                        crate::commands::toggle_capture(app2.clone(), state, CaptureMode::CopyText)
-                            .await;
-                });
-            }
-        })
-    {
-        tracing::warn!("copy shortcut register failed for '{hotkey}': {e}");
-    }
-}
-
-fn unregister_copy_hotkey(app: &AppHandle, hotkey: &str) {
-    if hotkey.is_empty() {
-        return;
-    }
-    if let Err(e) = app.global_shortcut().unregister(hotkey) {
-        tracing::warn!("copy shortcut unregister failed for '{hotkey}': {e}");
     }
 }
 
@@ -191,6 +77,19 @@ pub async fn clear_history(state: State<'_, SharedState>) -> AppResult<()> {
 }
 
 // ── Text translation ─────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn test_llm_connection(
+    state: State<'_, SharedState>,
+    base_url: String,
+    api_key: String,
+    model: String,
+) -> AppResult<()> {
+    state
+        .text_translator
+        .test_connection(&base_url, &api_key, &model)
+        .await
+}
 
 #[tauri::command]
 pub async fn translate_text(
@@ -638,7 +537,7 @@ fn hide_main_window_before_capture(app: &AppHandle) -> bool {
     }
 }
 
-fn toggle_main_window_from_popup_shortcut(app: &AppHandle) -> AppResult<()> {
+pub(crate) fn toggle_main_window_from_popup_shortcut(app: &AppHandle) -> AppResult<()> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
@@ -691,7 +590,7 @@ pub async fn begin_copy_capture(app: AppHandle, state: State<'_, SharedState>) -
     begin_capture_with_mode(app, state, CaptureMode::CopyText).await
 }
 
-async fn toggle_capture(
+pub(crate) async fn toggle_capture(
     app: AppHandle,
     state: State<'_, SharedState>,
     mode: CaptureMode,
@@ -736,8 +635,6 @@ async fn begin_capture_impl(app: &AppHandle, state: &SharedState) -> AppResult<(
 
     #[cfg(target_os = "macos")]
     {
-        let dir = capture::debug_reset_dir()?;
-        capture::debug_log(format!("[begin] debug dir={}", dir.display()));
         // Check before hiding the main window. Without permission macOS returns
         // a valid-looking black frame, which previously became a fullscreen
         // black overlay and looked like the external display had powered off.
@@ -1033,126 +930,115 @@ pub async fn load_capture_payload(state: State<'_, SharedState>) -> AppResult<Ca
     })
 }
 
+fn capture_message(err: &AppError) -> String {
+    match err {
+        AppError::User(message) => message.clone(),
+        AppError::Network(err) if err.is_timeout() => "请求超时，请重试".into(),
+        AppError::Network(err) if err.status().is_some() => "识别服务暂时不可用，请稍后重试".into(),
+        AppError::Network(_) => "连接失败，请检查网络后重试".into(),
+        AppError::Api(_) => "识别服务未能处理图片，请重试或重新框选".into(),
+        _ => "无法处理图片，请重新框选或重试".into(),
+    }
+}
+
+fn ensure_text(text: &str) -> AppResult<()> {
+    if text.trim().is_empty() {
+        return Err(AppError::User("未识别到文字，请重新框选或重试".into()));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn submit_capture_selection(
     app: AppHandle,
     state: State<'_, SharedState>,
     selection: CaptureRect,
 ) -> AppResult<CaptureTranslatePayload> {
-    if selection.width <= 4 || selection.height <= 4 {
-        return Err(AppError::Capture("selection too small".into()));
+    let generation = state
+        .capture_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let copy = *state.capture_mode.read().await == CaptureMode::CopyText;
+    let (crop, scale) = {
+        let guard = state.capture_session.read().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| AppError::User("截图已取消".into()))?;
+        let r = &selection;
+        if r.width <= 4
+            || r.height <= 4
+            || r.x.saturating_add(r.width) > session.img_w
+            || r.y.saturating_add(r.height) > session.img_h
+        {
+            return Err(AppError::User("请在屏幕内重新框选较大的区域".into()));
+        }
+        (
+            capture_window::crop_rgba(&session.rgba, session.img_w, r.x, r.y, r.width, r.height),
+            session.scale_factor,
+        )
+    };
+    emit_workflow_state(
+        &app,
+        if copy {
+            "正在识别文字…"
+        } else {
+            "正在翻译…"
+        },
+        "",
+        true,
+    )
+    .ok();
+    let result = async {
+        let png = encode_cropped_png(crop, selection.width, selection.height).await?;
+        if copy {
+            let ocr = ocr_extract_text(state.inner(), png, &selection, scale).await?;
+            if generation
+                != state
+                    .capture_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(AppError::User("截图已取消".into()));
+            }
+            copy_to_clipboard(&ocr.text)?;
+            Ok(String::new())
+        } else {
+            translate_capture_png(state.inner(), png, &selection, scale).await
+        }
     }
-
-    let mode = *state.capture_mode.read().await;
-    if mode == CaptureMode::CopyText {
-        emit_workflow_state(&app, "正在识别文字…", "", true).ok();
-
-        let result = async {
-            let (crop, scale_factor) = {
-                let guard = state.capture_session.read().await;
-                let session = guard
-                    .as_ref()
-                    .ok_or_else(|| AppError::Capture("capture session missing".into()))?;
-                (
-                    capture_window::crop_rgba(
-                        &session.rgba,
-                        session.img_w,
-                        selection.x,
-                        selection.y,
-                        selection.width,
-                        selection.height,
-                    ),
-                    session.scale_factor,
-                )
-            };
-
-            let png_bytes = encode_cropped_png(crop, selection.width, selection.height).await?;
-            let ocr_result =
-                ocr_extract_text(state.inner(), png_bytes, &selection, scale_factor).await?;
-            Ok(ocr_result)
-        }
-        .await;
-
-        match result {
-            Ok(ocr_result) => {
-                // Copy to clipboard
-                if let Err(e) = copy_to_clipboard(&ocr_result.text) {
-                    tracing::warn!("clipboard copy failed: {e}");
-                }
+    .await;
+    if generation
+        != state
+            .capture_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(AppError::User("截图已取消".into()));
+    }
+    match result {
+        Ok(image_base64) => {
+            if copy {
                 let _ = close_capture_window(&app);
+                restore_main_window_if_needed(&app, state.inner()).await;
                 reset_capture_state(state.inner()).await;
-                emit_workflow_state(&app, "", "", false).ok();
-                Ok(CaptureTranslatePayload {
-                    image_base64: String::new(),
-                    selection,
-                })
             }
-            Err(err) => {
-                #[cfg(target_os = "macos")]
-                capture::debug_log(format!("[select] ocr error={err}"));
-                emit_workflow_state(&app, "识别失败", "error", false).ok();
-                Err(err)
-            }
-        }
-    } else {
-        emit_workflow_state(&app, "正在翻译…", "", true).ok();
-
-        let result = async {
-            let (crop, scale_factor) = {
-                let guard = state.capture_session.read().await;
-                let session = guard
-                    .as_ref()
-                    .ok_or_else(|| AppError::Capture("capture session missing".into()))?;
-
-                #[cfg(target_os = "macos")]
-                capture::debug_log(format!(
-                    "[select] x={} y={} width={} height={} source_image={}x{} scale_factor={}",
-                    selection.x,
-                    selection.y,
-                    selection.width,
-                    selection.height,
-                    session.img_w,
-                    session.img_h,
-                    session.scale_factor
-                ));
-
-                (
-                    capture_window::crop_rgba(
-                        &session.rgba,
-                        session.img_w,
-                        selection.x,
-                        selection.y,
-                        selection.width,
-                        selection.height,
-                    ),
-                    session.scale_factor,
-                )
-            };
-
-            let png_bytes = encode_cropped_png(crop, selection.width, selection.height).await?;
-            #[cfg(target_os = "macos")]
-            capture::debug_write_bytes("03_crop.png", &png_bytes);
-            let image_base64 =
-                translate_capture_png(state.inner(), png_bytes, &selection, scale_factor).await?;
-
-            Ok::<CaptureTranslatePayload, AppError>(CaptureTranslatePayload {
+            emit_workflow_state(
+                &app,
+                if copy {
+                    "已复制文字"
+                } else {
+                    "翻译完成"
+                },
+                "ok",
+                false,
+            )
+            .ok();
+            Ok(CaptureTranslatePayload {
                 image_base64,
                 selection,
             })
         }
-        .await;
-
-        match result {
-            Ok(payload) => {
-                emit_workflow_state(&app, "翻译完成", "ok", false).ok();
-                Ok(payload)
-            }
-            Err(err) => {
-                #[cfg(target_os = "macos")]
-                capture::debug_log(format!("[select] error={err}"));
-                emit_workflow_state(&app, "翻译失败", "error", false).ok();
-                Err(err)
-            }
+        Err(err) => {
+            let message = capture_message(&err);
+            emit_workflow_state(&app, &message, "error", false).ok();
+            Err(AppError::User(message))
         }
     }
 }
@@ -1178,106 +1064,74 @@ async fn handle_capture_events(
 
         match event {
             CaptureEvent::Selection { x, y, w, h } => {
-                let mode = *state.capture_mode.read().await;
-
-                if mode == CaptureMode::CopyText {
-                    emit_workflow_state(&app, "正在识别文字…", "", true).ok();
-                    let _ = capture_window::capture_proxy().send_event(CaptureCommand::ShowLoading);
-
+                let copy = *state.capture_mode.read().await == CaptureMode::CopyText;
+                emit_workflow_state(
+                    &app,
+                    if copy {
+                        "正在识别文字…"
+                    } else {
+                        "正在翻译…"
+                    },
+                    "",
+                    true,
+                )
+                .ok();
+                let proxy = capture_window::capture_proxy();
+                let _ = proxy.send_event(CaptureCommand::ShowLoading);
+                let rect = CaptureRect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                };
+                let result: AppResult<CaptureCommand> = async {
                     let crop = capture_window::crop_rgba(&rgba, img_w, x, y, w, h);
-                    let rect = CaptureRect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    };
-
-                    let png_bytes = match encode_cropped_png(crop, w, h).await {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            tracing::error!("PNG encode failed: {e}");
-                            emit_workflow_state(&app, "截图编码失败", "error", false).ok();
-                            continue;
-                        }
-                    };
-
-                    match ocr_extract_text(&state, png_bytes, &rect, scale_factor).await {
-                        Ok(ocr_result) => {
-                            if let Err(e) = copy_to_clipboard(&ocr_result.text) {
-                                tracing::warn!("clipboard copy failed: {e}");
-                            }
-                            let _ =
-                                capture_window::capture_proxy().send_event(CaptureCommand::Close);
-                            emit_workflow_state(&app, "", "", false).ok();
-                        }
-                        Err(e) => {
-                            tracing::error!("OCR error: {e}");
-                            emit_workflow_state(&app, "识别失败", "error", false).ok();
-                            let _ =
-                                capture_window::capture_proxy().send_event(CaptureCommand::Close);
-                            break;
-                        }
+                    let png = encode_cropped_png(crop, w, h).await?;
+                    if copy {
+                        let ocr = ocr_extract_text(&state, png, &rect, scale_factor).await?;
+                        copy_to_clipboard(&ocr.text)?;
+                        Ok(CaptureCommand::Close)
+                    } else {
+                        let image = translate_capture_png(&state, png, &rect, scale_factor).await?;
+                        let jpeg = BASE64_STANDARD.decode(image)?;
+                        let (rgba_bytes, w, h) =
+                            tokio::task::spawn_blocking(move || decode_jpeg_to_rgba(&jpeg))
+                                .await
+                                .map_err(|_| AppError::User("译图解码失败，请重试".into()))??;
+                        Ok(CaptureCommand::ShowResult {
+                            rgba_bytes,
+                            x,
+                            y,
+                            w,
+                            h,
+                        })
                     }
-                } else {
-                    emit_workflow_state(&app, "正在翻译…", "", true).ok();
-                    let _ = capture_window::capture_proxy().send_event(CaptureCommand::ShowLoading);
-
-                    let crop = capture_window::crop_rgba(&rgba, img_w, x, y, w, h);
-                    let rect = CaptureRect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    };
-
-                    let png_bytes = match encode_cropped_png(crop, w, h).await {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            tracing::error!("PNG encode failed: {e}");
-                            emit_workflow_state(&app, "截图编码失败", "error", false).ok();
-                            continue;
-                        }
-                    };
-
-                    match translate_capture_png(&state, png_bytes, &rect, scale_factor).await {
-                        Ok(image_base64) => {
-                            if !image_base64.is_empty() {
-                                match BASE64_STANDARD.decode(&image_base64) {
-                                    Ok(jpeg_bytes) => {
-                                        let rgba_result = tokio::task::spawn_blocking(move || {
-                                            decode_jpeg_to_rgba(&jpeg_bytes)
-                                        })
-                                        .await;
-
-                                        match rgba_result {
-                                            Ok(Ok((result_rgba, rw, rh))) => {
-                                                let _ = capture_window::capture_proxy().send_event(
-                                                    CaptureCommand::ShowResult {
-                                                        rgba_bytes: result_rgba,
-                                                        x,
-                                                        y,
-                                                        w: rw,
-                                                        h: rh,
-                                                    },
-                                                );
-                                            }
-                                            Ok(Err(e)) => tracing::warn!("JPEG decode: {e}"),
-                                            Err(e) => tracing::warn!("spawn_blocking JPEG: {e}"),
-                                        }
-                                    }
-                                    Err(e) => tracing::warn!("base64 decode: {e}"),
-                                }
-                            }
-
-                            emit_workflow_state(&app, "翻译完成", "ok", false).ok();
-                        }
-                        Err(e) => {
-                            tracing::error!("Translation error: {e}");
-                            emit_workflow_state(&app, "翻译失败", "error", false).ok();
-                            let _ =
-                                capture_window::capture_proxy().send_event(CaptureCommand::Close);
-                            break;
-                        }
+                }
+                .await;
+                match result {
+                    Ok(command) => {
+                        let _ = proxy.send_event(command);
+                        emit_workflow_state(
+                            &app,
+                            if copy {
+                                "已复制文字"
+                            } else {
+                                "翻译完成"
+                            },
+                            "ok",
+                            false,
+                        )
+                        .ok();
+                    }
+                    Err(err) => {
+                        let _ = proxy.send_event(CaptureCommand::HideLoading);
+                        emit_workflow_state(
+                            &app,
+                            &format!("{}，按回车重试", capture_message(&err)),
+                            "error",
+                            false,
+                        )
+                        .ok();
                     }
                 }
             }
@@ -1354,6 +1208,9 @@ pub async fn close_overlay(app: AppHandle, state: State<'_, SharedState>) -> App
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 async fn reset_capture_state(state: &SharedState) {
+    state
+        .capture_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     capture::debug_log("[state] reset capture state");
     *state.capture_in_progress.write().await = false;
@@ -1384,12 +1241,6 @@ async fn restore_main_window_if_needed(app: &AppHandle, state: &SharedState) {
 
 #[cfg(target_os = "macos")]
 fn build_capture_preview_base64(preview_bytes: Vec<u8>, preview_mime: &str) -> (String, String) {
-    let extension = preview_mime
-        .split('/')
-        .nth(1)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("bin");
-    capture::debug_write_bytes(&format!("02_preview.{extension}"), &preview_bytes);
     capture::debug_log(format!(
         "[preview] reused capture preview mime={} bytes={}",
         preview_mime,
@@ -1479,16 +1330,16 @@ async fn translate_capture_png(
         response.regions.len()
     ));
 
+    if response.regions.is_empty() && response.pairs.is_empty() {
+        return Err(AppError::User("未识别到文字，请重新框选或重试".into()));
+    }
+    if response.rendered_image_base64.trim().is_empty() {
+        return Err(AppError::User("没有返回译图，请重试或重新框选".into()));
+    }
+
     if let Ok(mut history) = state.config_store.load_history().await {
         history.push(response.history_item.clone());
         let _ = state.config_store.save_history(&history).await;
-    }
-
-    #[cfg(target_os = "macos")]
-    if !response.rendered_image_base64.is_empty() {
-        if let Ok(bytes) = BASE64_STANDARD.decode(&response.rendered_image_base64) {
-            capture::debug_write_bytes("04_translated.jpg", &bytes);
-        }
     }
 
     Ok(response.rendered_image_base64)
@@ -1556,11 +1407,12 @@ async fn ocr_extract_text(
 }
 
 fn copy_to_clipboard(text: &str) -> AppResult<()> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|e| AppError::Capture(format!("clipboard init failed: {e}")))?;
+    ensure_text(text)?;
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|_| AppError::User("无法访问剪贴板，请重试".into()))?;
     clipboard
         .set_text(text.to_owned())
-        .map_err(|e| AppError::Capture(format!("clipboard set_text failed: {e}")))?;
+        .map_err(|_| AppError::User("无法写入剪贴板，请重试".into()))?;
     Ok(())
 }
 
@@ -1820,5 +1672,14 @@ mod update_tag_tests {
         ] {
             assert_eq!(normalize_release_tag(bad), None, "should reject {:?}", bad);
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    #[test]
+    fn whitespace_is_not_a_clipboard_result() {
+        assert!(super::ensure_text("   \n\t").is_err());
+        assert!(super::ensure_text("Привет").is_ok());
     }
 }

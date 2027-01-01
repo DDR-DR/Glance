@@ -5,6 +5,8 @@ pub type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("{0}")]
+    User(String),
     #[error("api error: {0}")]
     Api(String),
     #[error("base64 error: {0}")]

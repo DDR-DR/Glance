@@ -17,6 +17,7 @@ mod popup_shortcut;
 mod secure;
 mod self_test;
 mod startup;
+mod shortcuts;
 mod translate_cache;
 mod translate_engine;
 
@@ -31,11 +32,11 @@ use commands::{
     clear_history, clear_text_history, clear_translate_cache, close_overlay, hide_window,
     list_history, list_text_history, load_capture_payload, load_overlay_payload, load_settings,
     open_release_page, resize_main_window, save_settings, set_pin_on_top, show_overlay,
-    start_capture_translate, submit_capture_selection, translate_text,
+    start_capture_translate, submit_capture_selection, test_llm_connection, translate_text,
 };
 use config::ConfigStore;
 use llm_translate::LlmTranslateClient;
-use models::TranslatorSettings;
+use shortcuts::{set_shortcut_recording, shortcut_status};
 use tauri::{
     image::Image,
     menu::{MenuBuilder, MenuItemBuilder},
@@ -122,6 +123,7 @@ fn main() {
     }
 
     let app = tauri::Builder::default()
+        .manage(shortcuts::Registry::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if !startup::is_silent_launch(args) {
                 show_main_window(app);
@@ -144,17 +146,8 @@ fn main() {
             tauri::async_runtime::block_on(async move {
                 let config_store = ConfigStore::new(base_dir);
                 config_store.ensure().await?;
-                let settings = config_store
-                    .load_settings()
-                    .await
-                    .unwrap_or_else(|_| TranslatorSettings::default());
-
+                let settings = config_store.load_settings().await?;
                 commands::apply_autostart(&app_handle, settings.autostart);
-                commands::apply_hotkey(&app_handle, &settings.hotkey);
-                if let Some(ref popup) = settings.popup_shortcut {
-                    commands::apply_popup_shortcut(&app_handle, popup);
-                }
-                commands::apply_copy_hotkey(&app_handle, &settings.copy_hotkey);
                 commands::apply_pin_on_top(&app_handle, settings.pin_on_top);
 
                 // ── HTTP clients ────────────────────────────────────────────────
@@ -193,6 +186,7 @@ fn main() {
                 // inside `LlmTranslateClient`, so do not reuse the 10s client.
                 let llm_http = std::sync::Arc::new(
                     reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(std::time::Duration::from_secs(5))
                         .build()?,
                 );
@@ -208,11 +202,12 @@ fn main() {
                 translate_cache.load().await;
                 app_handle.manage(SharedState::new(
                     config_store,
-                    settings,
+                    settings.clone(),
                     api_client,
                     text_translator,
                     translate_cache,
                 ));
+                shortcuts::start(&app_handle, &settings).await;
                 Ok::<(), error::AppError>(())
             })?;
 
@@ -274,6 +269,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             load_settings,
+            shortcut_status,
+            set_shortcut_recording,
             save_settings,
             list_history,
             clear_history,
@@ -289,6 +286,7 @@ fn main() {
             load_overlay_payload,
             close_overlay,
             translate_text,
+            test_llm_connection,
             resize_main_window,
             set_pin_on_top,
             hide_window,

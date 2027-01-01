@@ -44,6 +44,85 @@ impl LlmTranslateClient {
         Self { http }
     }
 
+    async fn request(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        request: &ChatRequest,
+        timeout: std::time::Duration,
+    ) -> AppResult<ChatResponse> {
+        let url = endpoint(base_url)?;
+        if api_key.trim().is_empty() {
+            return Err(AppError::User("请填写 API Key".into()));
+        }
+        if request.model.trim().is_empty() {
+            return Err(AppError::User("请填写模型名称".into()));
+        }
+        let res = self
+            .http
+            .post(url)
+            .bearer_auth(api_key.trim())
+            .json(request)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let status = res.status();
+        if !status.is_success() {
+            let advice = match status.as_u16() {
+                401 | 403 => "请检查 API Key 和模型访问权限",
+                404 => "请检查接口完整地址和模型名称",
+                400 | 422 => "请检查模型名称、参数和接口格式",
+                402 => "请检查账户余额",
+                429 => "请求过多或额度不足，请稍后重试",
+                300..=399 => "请直接填写接口最终地址",
+                500..=599 => "模型服务暂时不可用，请稍后重试",
+                _ => "请求未成功，请检查接口配置",
+            };
+            return Err(AppError::User(format!("HTTP {status}，{advice}")));
+        }
+        // Never put credentials, query parameters, or raw response bodies in an error.
+        let body = res.bytes().await.map_err(request_error)?;
+        let reply: ChatResponse = serde_json::from_slice(&body).map_err(|_| {
+            AppError::User("响应格式不兼容，请检查是否为 Chat Completions 接口".into())
+        })?;
+        if !reply
+            .choices
+            .first()
+            .is_some_and(|v| !v.message.content.trim().is_empty())
+        {
+            return Err(AppError::User(
+                "模型未返回有效内容，请检查模型名称和接口格式".into(),
+            ));
+        }
+        Ok(reply)
+    }
+
+    pub async fn test_connection(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> AppResult<()> {
+        let request = ChatRequest {
+            model: model.trim().into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "Reply only OK".into(),
+            }],
+            temperature: 0.3,
+            max_tokens: None,
+        };
+        self.request(
+            base_url,
+            api_key,
+            &request,
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn translate(
         &self,
         text: &str,
@@ -78,8 +157,6 @@ impl LlmTranslateClient {
             .replace("{from}", from_label)
             .replace("{to}", to_label);
 
-        let url = base_url.trim().to_string();
-
         // A hard rule appended AFTER the user's custom prompt: the model must
         // never chat, refuse, or echo instructions. Whatever the input
         // language, it has to produce target-language text (or the input
@@ -94,7 +171,7 @@ impl LlmTranslateClient {
         );
 
         let request = ChatRequest {
-            model: model.to_string(),
+            model: model.trim().to_string(),
             messages: vec![
                 ChatMessage {
                     role: "system".to_string(),
@@ -113,34 +190,9 @@ impl LlmTranslateClient {
             max_tokens,
         };
 
-        let (status, body_text) = tokio::time::timeout(LLM_REQUEST_TIMEOUT, async {
-            let resp = self
-                .http
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", api_key))
-                .header("Content-Type", "application/json")
-                .json(&request)
-                .send()
-                .await
-                .map_err(AppError::Network)?;
-            let status = resp.status();
-            let body_text = resp.text().await.map_err(AppError::Network)?;
-            Ok::<_, AppError>((status, body_text))
-        })
-        .await
-        .map_err(|_| AppError::Timeout("LLM request timed out".into()))??;
-
-        if !status.is_success() {
-            let detail = truncate_chars(&body_text, 500);
-            return Err(AppError::HttpStatus(
-                status.as_u16(),
-                format!("LLM API error (HTTP {}): {}", status.as_u16(), detail),
-            ));
-        }
-
-        let chat_resp: ChatResponse = serde_json::from_str(&body_text)
-            .map_err(|e| AppError::Api(format!("LLM translate parse failed: {e}")))?;
-
+        let chat_resp = self
+            .request(base_url, api_key, &request, LLM_REQUEST_TIMEOUT)
+            .await?;
         let choice = chat_resp.choices.first();
         let translated = choice
             .map(|c| c.message.content.clone())
@@ -181,8 +233,40 @@ impl LlmTranslateClient {
     }
 }
 
-fn truncate_chars(value: &str, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
+fn endpoint(raw: &str) -> AppResult<reqwest::Url> {
+    let raw = raw.trim();
+    let invalid = || {
+        AppError::User(
+            "请填写完整的 HTTP 或 HTTPS 接口地址，例如 https://api.openai.com/v1/chat/completions"
+                .into(),
+        )
+    };
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) || !raw.contains("://") {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+fn request_error(e: reqwest::Error) -> AppError {
+    let msg = if e.is_timeout() {
+        "请求超时，请检查网络或模型服务"
+    } else if e.is_connect() {
+        "连接失败，请检查地址、网络和代理"
+    } else if e.is_builder() {
+        "请求格式错误，请检查接口地址和 API Key"
+    } else {
+        "请求失败，请检查网络和接口配置"
+    };
+    AppError::User(msg.into())
 }
 
 /// Cheap local language guess for auto-detect mode, good enough to drive the
@@ -246,10 +330,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn error_detail_truncation_preserves_utf8_boundaries() {
-        let input = format!("{}🙂tail", "中".repeat(500));
-        let detail = truncate_chars(&input, 500);
-        assert_eq!(detail.chars().count(), 500);
-        assert_eq!(detail, "中".repeat(500));
+    fn validate_endpoint_without_echoing_input() {
+        for bad in [
+            "",
+            "not-a-url",
+            "file:///test",
+            "https://user:secret@host/api",
+            "http://host/secret path",
+        ] {
+            let err = endpoint(bad).unwrap_err().to_string();
+            assert!(!err.contains("secret"));
+        }
+        assert!(endpoint("https://example.org/v1/chat/completions").is_ok());
+        assert!(endpoint("http://127.0.0.1:8000/v1/chat/completions").is_ok());
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_only_useful_replies_and_avoids_error_body() {
+        use std::io::{Read, Write};
+        let client = LlmTranslateClient::new(Arc::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        ));
+        for (status, body, ok) in [
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#,
+                true,
+            ),
+            ("200 OK", r#"{"choices":[]}"#, false),
+            (
+                "200 OK",
+                r#"{"choices":[{"message":{"role":"assistant","content":" "}}]}"#,
+                false,
+            ),
+            ("200 OK", "<html>secret</html>", false),
+            ("401 Unauthorized", "secret", false),
+        ] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/test", server.local_addr().unwrap());
+            let handler = std::thread::spawn(move || {
+                let (mut sock, _) = server.accept().unwrap();
+                let mut buf = [0; 4096];
+                let mut n = 0;
+                while !String::from_utf8_lossy(&buf[..n]).contains("Reply only OK") {
+                    let len = sock.read(&mut buf[n..]).unwrap();
+                    assert!(len > 0);
+                    n += len;
+                }
+                write!(
+                    sock,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let res = client.test_connection(&url, "fake-key", "fake-model").await;
+            handler.join().unwrap();
+            assert_eq!(res.is_ok(), ok);
+            if let Err(e) = res {
+                assert!(!e.to_string().contains("secret"));
+            }
+        }
     }
 }

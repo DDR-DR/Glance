@@ -7,9 +7,11 @@ use tokio::sync::Mutex;
 use crate::error::AppResult;
 use crate::models::{TextHistoryItem, TranslationHistoryItem, TranslatorSettings};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConfigStore {
     base_dir: PathBuf,
+    keys: Arc<Mutex<(String, String)>>,
+    pub notice: Arc<std::sync::OnceLock<String>>,
     settings_file: PathBuf,
     history_file: PathBuf,
     text_history_file: PathBuf,
@@ -25,6 +27,8 @@ impl ConfigStore {
         let cache_file = base_dir.join("translate_cache.json");
         Self {
             base_dir,
+            keys: Default::default(),
+            notice: Default::default(),
             settings_file,
             history_file,
             text_history_file,
@@ -39,9 +43,8 @@ impl ConfigStore {
 
     pub async fn ensure(&self) -> AppResult<()> {
         fs::create_dir_all(&self.base_dir).await?;
-        if fs::metadata(&self.settings_file).await.is_err() {
-            let bytes = serde_json::to_vec_pretty(&TranslatorSettings::default())?;
-            fs::write(&self.settings_file, bytes).await?;
+        if !fs::try_exists(&self.settings_file).await? {
+            self.write_settings(&TranslatorSettings::default())?;
         }
         if fs::metadata(&self.history_file).await.is_err() {
             fs::write(&self.history_file, b"[]").await?;
@@ -52,33 +55,91 @@ impl ConfigStore {
         Ok(())
     }
 
+    fn key_service(&self) -> String {
+        let id = self
+            .base_dir
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("com.harukaon.glance");
+        format!("{id}.llm-api-key")
+    }
+
+    fn write_settings(&self, settings: &TranslatorSettings) -> AppResult<()> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(&self.base_dir)?;
+        file.write_all(&serde_json::to_vec_pretty(settings)?)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.settings_file).map_err(|err| err.error)?;
+        Ok(())
+    }
+
     pub async fn load_settings(&self) -> AppResult<TranslatorSettings> {
         self.ensure().await?;
         let bytes = fs::read(&self.settings_file).await?;
-        let mut settings: TranslatorSettings = serde_json::from_slice(&bytes)?;
-        // Load the API key from DPAPI (Windows), Keychain (macOS), or the
-        // legacy plaintext field on platforms without a secret store.
-        let stored_key = settings.llm_config.api_key.clone();
-        let legacy_plaintext = !stored_key.is_empty()
-            && !stored_key.starts_with("enc:v1:")
-            && stored_key != "keychain:v1";
-        settings.llm_config.api_key = crate::secure::decrypt(&stored_key);
-        // One-time migration: move legacy plaintext into the platform store.
-        if legacy_plaintext {
-            let _ = self.save_settings(&settings).await;
+        let mut settings: TranslatorSettings = match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let backup = format!("settings-unreadable-{}.json", uuid::Uuid::new_v4());
+                fs::rename(&self.settings_file, self.base_dir.join(&backup)).await?;
+                self.notice
+                    .set(format!(
+                        "原设置格式错误，已保留在 {backup}，当前使用默认设置。"
+                    ))
+                    .ok();
+                let defaults = TranslatorSettings::default();
+                self.write_settings(&defaults)?;
+                return Ok(defaults);
+            }
+        };
+        // Known recordings produced by the old Mac Option-key recorder.
+        #[cfg(target_os = "macos")]
+        for combo in [&mut settings.hotkey, &mut settings.copy_hotkey]
+            .into_iter()
+            .chain(settings.popup_shortcut.iter_mut())
+        {
+            match combo.as_str() {
+                "Alt+Super+Ç" => *combo = "Command+Option+C".into(),
+                "Alt+Super+SS" => *combo = "Command+Option+S".into(),
+                _ => {}
+            }
+        }
+        let stored = settings.llm_config.api_key.clone();
+        let key = crate::secure::load_key(&self.key_service(), &stored);
+        if key.is_none() {
+            self.notice
+                .set("未能读取保存的 API Key。已保留原凭据，请检查钥匙串授权。".into())
+                .ok();
+        }
+        settings.llm_config.api_key = key.unwrap_or_default();
+        let legacy =
+            !stored.is_empty() && !stored.starts_with("enc:v1:") && stored != "keychain:v1";
+        *self.keys.lock().await = (
+            if legacy {
+                String::new()
+            } else {
+                settings.llm_config.api_key.clone()
+            },
+            stored,
+        );
+        if legacy && self.save_settings(&settings).await.is_err() {
+            self.notice
+                .set("无法迁移 API Key，已保留原配置。".into())
+                .ok();
         }
         Ok(settings)
     }
 
     pub async fn save_settings(&self, settings: &TranslatorSettings) -> AppResult<()> {
-        self.ensure().await?;
+        let mut keys = self.keys.lock().await;
         let mut stored = settings.clone();
-        // Protect the API key at rest. Windows uses DPAPI and macOS stores the
-        // value in Login Keychain. Other platforms keep the legacy field.
-        stored.llm_config.api_key = crate::secure::encrypt(&stored.llm_config.api_key);
-        let bytes = serde_json::to_vec_pretty(&stored)?;
-        fs::write(&self.settings_file, bytes).await?;
-        Ok(())
+        // Unrelated edits must never clear an inaccessible Keychain entry.
+        let key = &settings.llm_config.api_key;
+        if *key != keys.0 {
+            let marker = crate::secure::save_key(&self.key_service(), key)?;
+            *keys = (key.clone(), marker);
+        }
+        stored.llm_config.api_key.clone_from(&keys.1);
+        self.write_settings(&stored)
     }
 
     pub async fn load_history(&self) -> AppResult<Vec<TranslationHistoryItem>> {
@@ -201,5 +262,40 @@ mod tests {
         assert_eq!(history.len(), 20);
         assert_eq!(ids.len(), 20);
         let _ = tokio::fs::remove_dir_all(&store.base_dir).await;
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    #[tokio::test]
+    async fn missing_fields_keep_bindings_and_switches_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+        fs::write(&store.settings_file,r#"{"fromLang":"ru","hotkey":"Command+Option+K","copyHotkey":"Alt+Super+Ç","pinOnTop":true}"#).await.unwrap();
+        let mut settings = store.load_settings().await.unwrap();
+        assert_eq!(settings.from_lang, "ru");
+        assert!(settings.pin_on_top && settings.hotkey_enabled && settings.copy_hotkey_enabled);
+        #[cfg(target_os = "macos")]
+        assert_eq!(settings.copy_hotkey, "Command+Option+C");
+        settings.hotkey_enabled = false;
+        store.save_settings(&settings).await.unwrap();
+        let read = store.load_settings().await.unwrap();
+        assert_eq!(read.hotkey, "Command+Option+K");
+        assert!(!read.hotkey_enabled);
+        assert!(read.copy_hotkey_enabled);
+        assert!(store.notice.get().is_none());
+    }
+    #[tokio::test]
+    async fn unreadable_config_is_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(tmp.path().to_path_buf());
+        fs::write(&store.settings_file, b"broken").await.unwrap();
+        store.load_settings().await.unwrap();
+        assert!(store.notice.get().is_some());
+        assert!(std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| std::fs::read(e.path()).unwrap() == b"broken"));
     }
 }

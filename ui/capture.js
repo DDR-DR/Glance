@@ -110,7 +110,8 @@ function setError(message) {
   const errorEl = document.querySelector("#capture-error");
   if (!errorEl) return;
   errorEl.hidden = !state.error;
-  errorEl.textContent = state.error;
+  document.querySelector("#capture-error-message").textContent = state.error;
+  document.querySelector("#capture-hint").hidden = Boolean(state.error);
 }
 
 function updatePreviewImages() {
@@ -209,8 +210,12 @@ function pointerWithinSelection(event) {
   return p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
 }
 
-async function submitSelection(rectCss) {
-  const rect = cssRectToImageRect(rectCss);
+async function submitSelection(rectCss, retryRect = null) {
+  if (state.loading || !state.previewReady) return;
+  const rect = retryRect || cssRectToImageRect(rectCss);
+  // Rounded coordinates on Retina screens can overshoot the last pixel.
+  rect.width = Math.min(rect.width, state.payload.imageWidth - rect.x);
+  rect.height = Math.min(rect.height, state.payload.imageHeight - rect.y);
   if (rect.width <= 4 || rect.height <= 4) {
     state.selectionCss = null;
     state.selectionImage = null;
@@ -227,16 +232,23 @@ async function submitSelection(rectCss) {
 
   try {
     const result = await invoke("submit_capture_selection", { selection: rect });
+    if (state.copyTextMode) return;
+    if (!result?.imageBase64) throw new Error("没有返回译图，请重试或重新框选");
     state.selectionImage = result.selection;
     state.selectionCss = imageRectToCssRect(result.selection);
     state.resultImageBase64 = result.imageBase64;
     state.showResult = true;
   } catch (err) {
-    setError(err);
+    setError(err instanceof Error ? err.message : String(err));
   } finally {
     state.loading = false;
     updateSelectionLayer();
   }
+}
+
+function retrySelection() {
+  if (!state.error || state.loading || !state.selectionImage || !state.selectionCss) return;
+  return submitSelection(state.selectionCss, { ...state.selectionImage });
 }
 
 function applySecondaryAction(event) {
@@ -265,6 +277,16 @@ function beginSelectionDrag(event) {
 function bindCaptureEvents() {
   const root = document.querySelector("#capture-root");
   if (!root) return;
+
+  const errorBar = document.querySelector("#capture-error");
+  errorBar.addEventListener("pointerdown", event => event.stopPropagation());
+  document.querySelector("#capture-retry").addEventListener("click", retrySelection);
+  document.querySelector("#capture-selection-result").addEventListener("error", () => {
+    if (!state.resultImageBase64) return;
+    state.resultImageBase64 = "";
+    setError("译图无法显示，请重试或重新框选");
+    updateSelectionLayer();
+  });
 
   root.addEventListener("contextmenu", (event) => {
     event.preventDefault();
@@ -342,6 +364,11 @@ function bindCaptureEvents() {
   });
 
   window.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && state.error) {
+      event.preventDefault();
+      if (!event.repeat) retrySelection();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       cancelCapture();
@@ -366,7 +393,10 @@ function renderCapture() {
         <div class="capture-spinner" id="capture-spinner" hidden></div>
       </div>
       <div class="capture-hint" id="capture-hint">正在准备截图… · Esc/右键/双指取消</div>
-      <div class="capture-error" id="capture-error" hidden></div>
+      <div class="capture-error" id="capture-error" hidden>
+        <span role="alert" id="capture-error-message"></span>
+        <button type="button" id="capture-retry">重试 ↵</button>
+      </div>
     </div>`;
 
   const screenEl = document.querySelector("#capture-screen");

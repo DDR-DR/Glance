@@ -37,6 +37,15 @@ impl TextTranslator {
         }
     }
 
+    pub async fn test_connection(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> AppResult<()> {
+        self.llm.test_connection(base_url, api_key, model).await
+    }
+
     pub async fn translate(
         &self,
         text: &str,

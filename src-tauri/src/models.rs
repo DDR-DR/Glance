@@ -99,7 +99,7 @@ impl Default for LlmConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct TranslatorSettings {
     pub from_lang: String,
     pub to_lang: String,
@@ -125,14 +125,17 @@ pub struct TranslatorSettings {
     pub autostart: bool,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    pub hotkey_enabled: bool,
     #[serde(default = "default_copy_hotkey")]
     pub copy_hotkey: String,
+    pub copy_hotkey_enabled: bool,
     #[serde(default)]
     pub text_translate_engine: TextTranslateEngine,
     #[serde(default)]
     pub llm_config: LlmConfig,
     #[serde(default)]
     pub popup_shortcut: Option<String>,
+    pub popup_shortcut_enabled: bool,
     #[serde(default)]
     pub proxy_mode: ProxyMode,
     #[serde(default)]
@@ -199,10 +202,13 @@ impl Default for TranslatorSettings {
             close_on_outside_click: true,
             autostart: false,
             hotkey: default_hotkey(),
+            hotkey_enabled: true,
             copy_hotkey: default_copy_hotkey(),
+            copy_hotkey_enabled: true,
             text_translate_engine: TextTranslateEngine::default(),
             llm_config: LlmConfig::default(),
             popup_shortcut: None,
+            popup_shortcut_enabled: true,
             proxy_mode: ProxyMode::default(),
             custom_proxy: String::new(),
             allow_fallback_engine: false,
@@ -241,11 +247,21 @@ fn default_monitor_scale_factor() -> f64 {
 }
 
 fn default_hotkey() -> String {
-    "CommandOrControl+Shift+X".to_string()
+    if cfg!(target_os = "macos") {
+        "Command+Option+S"
+    } else {
+        "CommandOrControl+Shift+X"
+    }
+    .into()
 }
 
 fn default_copy_hotkey() -> String {
-    "CommandOrControl+Shift+C".to_string()
+    if cfg!(target_os = "macos") {
+        "Command+Option+C"
+    } else {
+        "CommandOrControl+Shift+C"
+    }
+    .into()
 }
 
 fn default_capture_to_lang() -> String {

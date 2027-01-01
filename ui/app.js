@@ -3,6 +3,9 @@ import { shouldTranslateOnInput, shouldTranslateOnEnter } from "./ime-guards.mjs
 import { canRetranslateNow } from "./retranslate.mjs";
 import { isNewerVersion } from "./version.mjs";
 import { settingsWindowTarget } from "./window-resize.mjs";
+import { recordShortcut, shortcutLabels } from "./shortcuts.mjs";
+
+const isMac = /Mac/i.test(navigator.platform);
 
 const LANGUAGES = [
   { value: "auto", label: "自动检测" },
@@ -349,8 +352,11 @@ function defaultSettings() {
     overlayFontScale: 1,
     closeOnOutsideClick: true,
     autostart: false,
-    hotkey: "CommandOrControl+Shift+X",
-    copyHotkey: "CommandOrControl+Shift+C",
+    hotkey: isMac ? "Command+Option+S" : "CommandOrControl+Shift+X",
+    copyHotkey: isMac ? "Command+Option+C" : "CommandOrControl+Shift+C",
+    hotkeyEnabled: true,
+    copyHotkeyEnabled: true,
+    popupShortcutEnabled: true,
     textTranslateEngine: "bing",
     llmConfig: {
       baseUrl: "https://api.openai.com/v1/chat/completions",
@@ -474,7 +480,7 @@ function swapLanguages() {
 }
 
 function shortcutKeysHtml(hk) {
-  const parts = hk.replace("CommandOrControl", "Ctrl").split("+");
+  const parts = shortcutLabels(hk, isMac);
   return parts.map(p => `<span class="shortcut-key">${escapeHtml(p)}</span>`).join(" + ");
 }
 
@@ -505,7 +511,8 @@ async function ensureTauriApi() {
     if (cmd === "save_settings") return args?.settings || defaultSettings();
     if (cmd === "list_history" || cmd === "list_text_history") return [];
     if (cmd === "clear_translate_cache") return 0;
-    if (cmd === "check_update") return null;
+    if (cmd === "check_update" || cmd === "set_shortcut_recording") return null;
+    if (cmd === "shortcut_status") return [];
     if ([
       "resize_main_window",
       "hide_window",
@@ -638,6 +645,10 @@ async function bindMainListeners() {
     }
     updateSides();
   });
+  await listen("shortcut:recorded", ({ payload }) => {
+    const field = shortcutRows[payload]?.[1];
+    if (field && finishRecording) finishRecording(state.settings[field]);
+  });
   await listen("main:focus-text-input", () => {
     focusTextInputIfAllowed({
       mode,
@@ -748,24 +759,8 @@ function renderMain() {
               <span class="settings-label">开机自启</span>
               <button class="toggle ${state.settings.autostart ? "on" : ""}" id="autostart" aria-pressed="${state.settings.autostart}"></button>
             </div>
-            <div class="settings-row">
-              <span class="settings-label">截图翻译</span>
-              <div class="shortcut-row settings-shortcut" id="shortcut-row">
-                快捷键: ${state.settings.hotkey ? shortcutKeysHtml(state.settings.hotkey) : "未设置"} <span class="shortcut-hint">点击可设置</span>
-              </div>
-            </div>
-            <div class="settings-row">
-              <span class="settings-label">截图复制</span>
-              <div class="shortcut-row settings-shortcut" id="copy-shortcut-row">
-                快捷键: ${state.settings.copyHotkey ? shortcutKeysHtml(state.settings.copyHotkey) : "未设置"} <span class="shortcut-hint">点击可设置</span>
-              </div>
-            </div>
-            <div class="settings-row">
-              <span class="settings-label">弹出窗口</span>
-              <div class="shortcut-row settings-shortcut" id="popup-shortcut-row">
-                ${state.settings.popupShortcut ? shortcutKeysHtml(state.settings.popupShortcut) : "未设置"} <span class="shortcut-hint">点击可设置</span>
-              </div>
-            </div>
+            ${shortcutRows.map(shortcutMarkup).join("")}
+            <div id="shortcut-notice" role="alert" class="settings-notice" hidden></div>
             <div class="settings-row">
               <span class="settings-label">版本</span>
               <div class="update-row">
@@ -798,6 +793,10 @@ function renderMain() {
               <input class="settings-input" id="llm-model" type="text"
                       value="${escapeHtml(state.settings.llmConfig.model)}"
                       placeholder="gpt-4o-mini" />
+            </div>
+            <div class="settings-row connection-row">
+              <button type="button" id="test-llm-btn" class="update-btn">检测连接</button>
+              <span class="settings-hint" id="llm-test-hint" role="status">仅向当前模型发送一条简短测试消息</span>
             </div>
             <div class="settings-row">
               <span class="settings-label">最大输出 Tokens</span>
@@ -947,9 +946,7 @@ function renderMain() {
     saveSettings().catch(() => {});
   });
   document.querySelector("#capture-btn").addEventListener("click", e => { e.stopPropagation(); startCapture(); });
-  document.querySelector("#shortcut-row").addEventListener("click", e => { e.stopPropagation(); startHotkeyRecording(); });
-  document.querySelector("#copy-shortcut-row").addEventListener("click", e => { e.stopPropagation(); startCopyHotkeyRecording(); });
-  document.querySelector("#popup-shortcut-row").addEventListener("click", e => { e.stopPropagation(); startPopupShortcutRecording(); });
+  bindShortcuts();
 
   // Engine switcher
   document.querySelectorAll("#engine-switcher .engine-btn").forEach(btn => {
@@ -1006,17 +1003,57 @@ function renderMain() {
   const modelInput = document.querySelector("#llm-model");
   const promptInput = document.querySelector("#llm-prompt");
   const autoPromptInput = document.querySelector("#llm-auto-prompt");
-  if (baseUrlInput) baseUrlInput.addEventListener("change", e => {
-    state.settings.llmConfig.baseUrl = e.target.value.trim();
-    settingsChangedAndRetranslate().catch(() => {});
-  });
-  if (apiKeyInput) apiKeyInput.addEventListener("change", e => {
-    state.settings.llmConfig.apiKey = e.target.value.trim();
-    settingsChangedAndRetranslate().catch(() => {});
-  });
-  if (modelInput) modelInput.addEventListener("change", e => {
-    state.settings.llmConfig.model = e.target.value.trim();
-    settingsChangedAndRetranslate().catch(() => {});
+  const testButton = document.getElementById("test-llm-btn");
+  const testHint = document.getElementById("llm-test-hint");
+  let probeVersion = 0;
+  let saveError = "";
+  for (const [input, name] of [[baseUrlInput, "baseUrl"], [apiKeyInput, "apiKey"], [modelInput, "model"]]) {
+    input.addEventListener("input", () => {
+      probeVersion++;
+      testHint.textContent = "";
+      testButton.disabled = false;
+    });
+    input.addEventListener("change", () => {
+      // Editing an endpoint or testing it must not send the current translation.
+      invalidateTranslation();
+      state.textLoading = false;
+      state.settings.llmConfig[name] = input.value.trim();
+      updateSides();
+      saveSettings().then(() => { saveError = ""; }).catch(err => {
+        saveError = String(err);
+        testHint.dataset.kind = "error";
+        testHint.textContent = saveError;
+      });
+    });
+  }
+  testButton.addEventListener("click", async () => {
+    const version = ++probeVersion;
+    const params = {
+      baseUrl: baseUrlInput.value.trim(),
+      apiKey: apiKeyInput.value.trim(),
+      model: modelInput.value.trim(),
+    };
+    testButton.disabled = true;
+    testHint.dataset.kind = "";
+    testHint.textContent = "正在连接…";
+    try {
+      await settingsSaveQueue;
+      if (version !== probeVersion) return;
+      if (saveError) throw saveError;
+      await invoke("test_llm_connection", params);
+      if (version !== probeVersion) return;
+      testHint.dataset.kind = "ok";
+      testHint.textContent = "连接成功，模型已返回有效内容";
+    } catch (err) {
+      if (version !== probeVersion) return;
+      testHint.dataset.kind = "error";
+      testHint.textContent = String(err);
+    } finally {
+      if (version === probeVersion) {
+        testButton.disabled = false;
+        if (state.settingsOpen) resizeForSettings();
+      }
+    }
   });
   if (promptInput) promptInput.addEventListener("change", e => {
     state.settings.llmConfig.prompt = e.target.value;
@@ -1417,138 +1454,127 @@ function speakInput() {
 
 /* ── Hotkey recorder ── */
 
-const KEY_MAP = {
-  " ":"Space","ArrowUp":"Up","ArrowDown":"Down","ArrowLeft":"Left","ArrowRight":"Right",
-  "Escape":"Escape","Enter":"Return","Tab":"Tab","Backspace":"Backspace",
-  "Delete":"Delete","Insert":"Insert","Home":"Home","End":"End",
-  "PageUp":"PageUp","PageDown":"PageDown",
-  "F1":"F1","F2":"F2","F3":"F3","F4":"F4","F5":"F5","F6":"F6",
-  "F7":"F7","F8":"F8","F9":"F9","F10":"F10","F11":"F11","F12":"F12",
-};
+const shortcutRows = [
+  ["shortcut-row", "hotkey", "截图翻译"],
+  ["copy-shortcut-row", "copyHotkey", "截图复制"],
+  ["popup-shortcut-row", "popupShortcut", "弹出窗口"],
+];
+let finishRecording = null;
+let changingShortcut = false;
 
-function startHotkeyRecording() {
-  if (state.hotkeyRecording) return;
-  state.hotkeyRecording = true;
-  const row = document.querySelector("#shortcut-row");
-  if (!row) return;
-  row.classList.add("recording");
-  row.innerHTML = `按下快捷键…`;
-
-  function onKey(e) {
-    e.preventDefault();
-    e.stopPropagation();
-    const mods = [];
-    if (e.ctrlKey) mods.push("CommandOrControl");
-    if (e.altKey) mods.push("Alt");
-    if (e.shiftKey) mods.push("Shift");
-    if (e.metaKey) mods.push("Super");
-    if (["Control","Alt","Shift","Meta"].includes(e.key)) return;
-    if (e.key === "Escape") { finishRecording(null); return; }
-    let key = KEY_MAP[e.key] || (e.key.length === 1 ? e.key.toUpperCase() : null);
-    if (!key) {
-      return;
-    }
-    finishRecording([...mods, key].join("+"));
-  }
-
-  function finishRecording(combo) {
-    document.removeEventListener("keydown", onKey, true);
-    state.hotkeyRecording = false;
-    if (combo) {
-      state.settings.hotkey = combo;
-      saveSettings().catch(() => {});
-    }
-    const r = document.querySelector("#shortcut-row");
-    if (r) {
-      r.classList.remove("recording");
-      r.innerHTML = `快捷键: ${shortcutKeysHtml(state.settings.hotkey)} <span class="shortcut-hint">点击可设置快捷键</span>`;
-    }
-  }
-
-  document.addEventListener("keydown", onKey, true);
+function shortcutMarkup([id, field, label]) {
+  return `<div class="settings-row binding-row">
+    <span class="settings-label">${label}</span>
+    <button type="button" id="${id}" class="shortcut-row settings-shortcut" aria-label="录制${label}快捷键"></button>
+    <button type="button" id="${id}-toggle" class="toggle" aria-label="启用${label}快捷键"></button>
+  </div>`;
 }
 
-function startCopyHotkeyRecording() {
-  if (state.hotkeyRecording) return;
-  state.hotkeyRecording = true;
-  const row = document.querySelector("#copy-shortcut-row");
-  if (!row) return;
-  row.classList.add("recording");
-  row.innerHTML = `按下快捷键…`;
-
-  function onKey(e) {
-    e.preventDefault();
-    e.stopPropagation();
-    const mods = [];
-    if (e.ctrlKey) mods.push("CommandOrControl");
-    if (e.altKey) mods.push("Alt");
-    if (e.shiftKey) mods.push("Shift");
-    if (e.metaKey) mods.push("Super");
-    if (["Control","Alt","Shift","Meta"].includes(e.key)) return;
-    if (e.key === "Escape") { finishRecording(null); return; }
-    let key = KEY_MAP[e.key] || (e.key.length === 1 ? e.key.toUpperCase() : null);
-    if (!key) {
-      return;
-    }
-    finishRecording([...mods, key].join("+"));
+function refreshShortcutRows() {
+  for (const [id, field] of shortcutRows) {
+    const row = document.getElementById(id);
+    const toggle = document.getElementById(id + "-toggle");
+    const combo = state.settings[field];
+    const enabled = Boolean(combo && state.settings[field + "Enabled"] !== false);
+    row.innerHTML = (combo ? shortcutKeysHtml(combo) : "未设置") +
+      `<span class="shortcut-hint">${combo && !enabled ? "已停用" : "点击设置"}</span>`;
+    row.classList.toggle("is-off", !enabled);
+    row.classList.remove("recording");
+    toggle.classList.toggle("on", enabled);
+    toggle.setAttribute("aria-pressed", String(enabled));
+    toggle.disabled = !combo;
+    toggle.title = !combo ? "请先录制快捷键" : enabled ? "停用，保留组合键" : "启用快捷键";
   }
-
-  function finishRecording(combo) {
-    document.removeEventListener("keydown", onKey, true);
-    state.hotkeyRecording = false;
-    if (combo) {
-      state.settings.copyHotkey = combo;
-      saveSettings().catch(() => {});
-    }
-    const r = document.querySelector("#copy-shortcut-row");
-    if (r) {
-      r.classList.remove("recording");
-      r.innerHTML = `快捷键: ${shortcutKeysHtml(state.settings.copyHotkey)} <span class="shortcut-hint">点击可设置</span>`;
-    }
-  }
-
-  document.addEventListener("keydown", onKey, true);
 }
 
-function startPopupShortcutRecording() {
-  if (state.hotkeyRecording) return;
-  state.hotkeyRecording = true;
-  const row = document.querySelector("#popup-shortcut-row");
-  if (!row) return;
-  row.classList.add("recording");
-  row.innerHTML = `按下快捷键…`;
+async function showShortcutStatus(error = "") {
+  const notice = document.getElementById("shortcut-notice");
+  if (!notice) return;
+  const warnings = await invoke("shortcut_status").catch(() => []);
+  const message = [error, ...(warnings || [])].filter(Boolean).join("。");
+  notice.textContent = message;
+  notice.hidden = !message;
+  if (message && !state.settingsOpen) {
+    state.status = message;
+    state.statusType = "error";
+    updateSides();
+  }
+  if (state.settingsOpen) resizeForSettings();
+}
 
+async function changeShortcut(field, combo, enabled) {
+  if (changingShortcut) return;
+  changingShortcut = true;
+  const key = field + "Enabled";
+  const old = { [field]: state.settings[field], [key]: state.settings[key] };
+  Object.assign(state.settings, { [field]: combo, [key]: enabled });
+  let error = "";
+  try {
+    await saveSettings();
+  } catch (err) {
+    Object.assign(state.settings, old);
+    error = String(err);
+  } finally {
+    changingShortcut = false;
+    refreshShortcutRows();
+    await showShortcutStatus(error);
+  }
+}
+
+function bindShortcuts() {
+  refreshShortcutRows();
+  showShortcutStatus();
+  for (const [id, field] of shortcutRows) {
+    const row = document.getElementById(id);
+    row.addEventListener("click", () => startHotkeyRecording(row, field));
+    document.getElementById(id + "-toggle").addEventListener("click", () => {
+      const combo = state.settings[field];
+      if (!combo || state.hotkeyRecording || changingShortcut) return;
+      changeShortcut(field, combo, state.settings[field + "Enabled"] === false);
+    });
+  }
+}
+
+function startHotkeyRecording(row, field) {
+  if (state.hotkeyRecording || changingShortcut) return;
+  state.hotkeyRecording = true;
+  row.classList.add("recording");
+  row.textContent = "按下组合键 · Esc 取消";
+  const timer = setTimeout(cancel, 20000);
+  const outside = e => { if (!row.contains(e.target)) cancel(); };
+  function cancel() { finish(null); }
   function onKey(e) {
     e.preventDefault();
     e.stopPropagation();
-    const mods = [];
-    if (e.ctrlKey) mods.push("CommandOrControl");
-    if (e.altKey) mods.push("Alt");
-    if (e.shiftKey) mods.push("Shift");
-    if (e.metaKey) mods.push("Super");
-    if (["Control","Alt","Shift","Meta"].includes(e.key)) return;
-    if (e.key === "Escape") { finishRecording(null); return; }
-    let key = KEY_MAP[e.key] || (e.key.length === 1 ? e.key.toUpperCase() : null);
-    if (!key) {
+    if (e.key === "Escape") return cancel();
+    const combo = recordShortcut(e, isMac);
+    if (!combo) return;
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && !/^F\d+$/.test(combo)) {
+      row.textContent = isMac ? "请同时按 ⌘、⌥ 或 ⌃" : "请同时按 Ctrl 或 Alt";
       return;
     }
-    finishRecording([...mods, key].join("+"));
+    finish(combo);
   }
-
-  function finishRecording(combo) {
+  function finish(combo) {
+    if (finishRecording !== finish) return;
+    clearTimeout(timer);
+    finishRecording = null;
     document.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("pointerdown", outside, true);
+    window.removeEventListener("blur", cancel);
     state.hotkeyRecording = false;
-    state.settings.popupShortcut = combo || null;
-    saveSettings().catch(() => {});
-    const r = document.querySelector("#popup-shortcut-row");
-    if (r) {
-      r.classList.remove("recording");
-      const display = state.settings.popupShortcut ? shortcutKeysHtml(state.settings.popupShortcut) : "未设置";
-      r.innerHTML = `${display} <span class="shortcut-hint">点击可设置</span>`;
-    }
+    invoke("set_shortcut_recording", { active: false }).catch(() => {});
+    if (combo) changeShortcut(field, combo, true);
+    else refreshShortcutRows();
   }
-
+  finishRecording = finish;
   document.addEventListener("keydown", onKey, true);
+  document.addEventListener("pointerdown", outside, true);
+  window.addEventListener("blur", cancel);
+  invoke("set_shortcut_recording", { active: true }).catch(err => {
+    cancel();
+    showShortcutStatus(String(err));
+  });
 }
 
 /* ── Overlay (unchanged) ── */
