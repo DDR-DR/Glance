@@ -278,11 +278,14 @@ mod upgrade_tests {
         assert!(settings.pin_on_top && settings.hotkey_enabled && settings.copy_hotkey_enabled);
         #[cfg(target_os = "macos")]
         assert_eq!(settings.copy_hotkey, "Command+Option+C");
+        assert!(settings.github_update_notifications);
+        settings.github_update_notifications = false;
         settings.hotkey_enabled = false;
         store.save_settings(&settings).await.unwrap();
         let read = store.load_settings().await.unwrap();
         assert_eq!(read.hotkey, "Command+Option+K");
         assert!(!read.hotkey_enabled);
+        assert!(!read.github_update_notifications);
         assert!(read.copy_hotkey_enabled);
         assert!(store.notice.get().is_none());
     }

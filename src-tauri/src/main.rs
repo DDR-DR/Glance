@@ -20,6 +20,7 @@ mod startup;
 mod shortcuts;
 mod translate_cache;
 mod translate_engine;
+mod updates;
 
 use std::path::PathBuf;
 
@@ -28,13 +29,14 @@ use app_state::SharedState;
 use bing_translate::BingTranslateClient;
 use builtin_translate::BuiltinTranslateClient;
 use commands::{
-    begin_capture, begin_copy_capture, cancel_capture, capture_debug_log, check_update,
+    begin_capture, begin_copy_capture, cancel_capture, capture_debug_log,
     clear_history, clear_text_history, clear_translate_cache, close_overlay, hide_window,
     list_history, list_text_history, load_capture_payload, load_overlay_payload, load_settings,
-    open_release_page, resize_main_window, save_settings, set_pin_on_top, show_overlay,
+    resize_main_window, save_settings, set_pin_on_top, show_overlay,
     start_capture_translate, submit_capture_selection, test_llm_connection, translate_text,
 };
 use config::ConfigStore;
+use updates::{cached_update, check_update, open_release_page};
 use llm_translate::LlmTranslateClient;
 use shortcuts::{set_shortcut_recording, shortcut_status};
 use tauri::{
@@ -135,6 +137,7 @@ fn main() {
             // flag so the main window stays hidden (tray only) on OS startup.
             Some(vec![startup::SILENT_START_ARG]),
         ))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let base_dir = app
@@ -143,7 +146,7 @@ fn main() {
                 .unwrap_or_else(|_| PathBuf::from(".").join(".glance"));
 
             let app_handle = app.handle().clone();
-            tauri::async_runtime::block_on(async move {
+            let updates_enabled = tauri::async_runtime::block_on(async move {
                 let config_store = ConfigStore::new(base_dir);
                 config_store.ensure().await?;
                 let settings = config_store.load_settings().await?;
@@ -208,7 +211,7 @@ fn main() {
                     translate_cache,
                 ));
                 shortcuts::start(&app_handle, &settings).await;
-                Ok::<(), error::AppError>(())
+                Ok::<bool, error::AppError>(settings.github_update_notifications)
             })?;
 
             // ── System tray ──────────────────────────────────────────────
@@ -216,8 +219,9 @@ fn main() {
 
             let show = MenuItemBuilder::with_id("show", "显示窗口").build(app)?;
             let capture_translate = MenuItemBuilder::with_id("capture_translate", "截图翻译").build(app)?;
+            let releases = MenuItemBuilder::with_id("releases", "查看 GitHub 发布页").build(app)?;
             let quit = MenuItemBuilder::with_id("quit", "退出").build(app)?;
-            let menu = MenuBuilder::new(app).items(&[&show, &capture_translate, &quit]).build()?;
+            let menu = MenuBuilder::new(app).items(&[&show, &capture_translate, &releases, &quit]).build()?;
 
             TrayIconBuilder::new()
                 .icon(icon)
@@ -230,6 +234,7 @@ fn main() {
                     "capture_translate" => {
                         start_capture_translate(app);
                     }
+                    "releases" => { let _ = open_release_page(); }
                     "quit" => {
                         app.exit(0);
                     }
@@ -243,6 +248,8 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            updates::start(app.handle(), releases, updates_enabled);
 
             // ── Intercept window close → hide to tray ────────────────────
             let main_window = app.get_webview_window("main").unwrap();
@@ -291,6 +298,7 @@ fn main() {
             set_pin_on_top,
             hide_window,
             capture_debug_log,
+            cached_update,
             check_update,
             open_release_page
         ])

@@ -1,6 +1,5 @@
 // 版本号比较。Release tag 形如 `v0.2.30`，也可能带后缀（`0.2.31-beta.1`、`0.2.31+build.5`）。
-// 「有没有新版本」这件事放在前端判：Rust 的 check_update 只把 GitHub 上的最新 tag
-// 与当前版本原样带回来，判定逻辑在这里，能用 node --test 单独测。
+// 和 Rust 后台检查一样，提醒只展示更高的正式版本。
 //
 // 按 SemVer 2.0 的优先级规则来（https://semver.org/）：
 //   1. 数字段逐段按整数比，不是字典序（`0.2.10` 比 `0.2.9` 新）；
@@ -68,4 +67,8 @@ export function compareVersions(a, b) {
 
 export function isNewerVersion(latest, current) {
   return compareVersions(latest, current) > 0;
+}
+
+export function isStableUpdate(latest, current) {
+  return parseVersion(latest)?.prerelease.length === 0 && isNewerVersion(latest, current);
 }

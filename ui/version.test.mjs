@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { compareVersions, isNewerVersion, parseVersion } from "./version.mjs";
+import { compareVersions, isNewerVersion, isStableUpdate, parseVersion } from "./version.mjs";
 
 test("按数字段比，不是按字符串比", () => {
   assert.equal(isNewerVersion("0.2.10", "0.2.9"), true);
@@ -60,4 +60,12 @@ test("解析不出来的一律按没有新版本处理", () => {
   assert.deepEqual(parseVersion("0.2.31-beta.2+build.7"), {
     numbers: [0, 2, 31], prerelease: ["beta", "2"], build: "build.7",
   });
+});
+
+test("GitHub 更新提醒只显示更新的正式版本", () => {
+  for (const version of [undefined, "", "nightly", "v0.2.38-rc.1", "v0.2.37+build.2", "0.2.36"]) {
+    assert.equal(isStableUpdate(version, "0.2.37"), false);
+  }
+  assert.equal(isStableUpdate("v0.2.38", "0.2.37"), true);
+  assert.equal(isStableUpdate("0.2.37", "0.2.37-beta.1"), true);
 });

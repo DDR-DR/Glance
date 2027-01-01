@@ -123,6 +123,7 @@ pub struct TranslatorSettings {
     pub close_on_outside_click: bool,
     #[serde(default)]
     pub autostart: bool,
+    pub github_update_notifications: bool,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
     pub hotkey_enabled: bool,
@@ -201,6 +202,7 @@ impl Default for TranslatorSettings {
             overlay_font_scale: 1.0,
             close_on_outside_click: true,
             autostart: false,
+            github_update_notifications: true,
             hotkey: default_hotkey(),
             hotkey_enabled: true,
             copy_hotkey: default_copy_hotkey(),
@@ -453,10 +455,7 @@ mod tests {
     }
 }
 
-/// 一次更新检查的结果。latest 已过白名单（去 v 前缀，只留 0-9a-z.-+），谁更新交给
-/// 前端判（ui/version.mjs 里有单测），Rust 这边不做版本比较。
-/// 这里刻意没有 url 字段：要打开的地址是 commands.rs 里的常量，不让一个从前端
-/// 绕回来的字符串再去决定浏览器打开哪儿。
+/// Release metadata only. The browser destination is fixed in updates.rs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {

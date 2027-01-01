@@ -1,7 +1,7 @@
 import { focusTextInputIfAllowed } from "./focus-helpers.mjs";
 import { shouldTranslateOnInput, shouldTranslateOnEnter } from "./ime-guards.mjs";
 import { canRetranslateNow } from "./retranslate.mjs";
-import { isNewerVersion } from "./version.mjs";
+import { isStableUpdate } from "./version.mjs";
 import { settingsWindowTarget } from "./window-resize.mjs";
 import { recordShortcut, shortcutLabels } from "./shortcuts.mjs";
 
@@ -352,6 +352,7 @@ function defaultSettings() {
     overlayFontScale: 1,
     closeOnOutsideClick: true,
     autostart: false,
+    githubUpdateNotifications: true,
     hotkey: isMac ? "Command+Option+S" : "CommandOrControl+Shift+X",
     copyHotkey: isMac ? "Command+Option+C" : "CommandOrControl+Shift+C",
     hotkeyEnabled: true,
@@ -511,7 +512,7 @@ async function ensureTauriApi() {
     if (cmd === "save_settings") return args?.settings || defaultSettings();
     if (cmd === "list_history" || cmd === "list_text_history") return [];
     if (cmd === "clear_translate_cache") return 0;
-    if (cmd === "check_update" || cmd === "set_shortcut_recording") return null;
+    if (cmd === "check_update" || cmd === "cached_update" || cmd === "set_shortcut_recording") return null;
     if (cmd === "shortcut_status") return [];
     if ([
       "resize_main_window",
@@ -538,95 +539,115 @@ function saveSettings() {
   return saved;
 }
 
-// 更新检查：只查 GitHub Releases 的最新 tag，比当前版本新才把按钮换成「打开下载页」。
-// 版本比较在 ui/version.mjs（有单测）。打开动作走 Rust 的 open_release_page，它不收
-// 参数、要打开的地址是 Rust 侧的常量，前端这里只负责说「打开」。
-// 启动后静默查一次，查不到（离线 / 限流）不打扰。
-//
-// 这一行的状态全收在下面几个变量里，只有 renderUpdateRow() 一处写 DOM。启动那次静默
-// 检查和用户手动点的那次可能同时在飞（静默那次走代理最长 20s），所以照 translateSeq
-// 的同一办法处理：每次检查领一个号，回来时号不是最新的那一次直接丢弃，不碰状态也不碰
-// DOM —— 否则「更早发出、更晚返回」的那次会把用户刚点出来的结果盖掉。
+// 后台定时检查和系统通知由 Rust 负责。渲染或重载窗口只读取缓存。
 let pendingUpdate = null;
 let updateChecking = false;
 let updateHint = "";
 let updateSeq = 0;
 let appVersion = "";
-let silentUpdateStarted = false;
+let savingUpdatePreference = false;
 
 function renderUpdateRow() {
   const btn = document.querySelector("#check-update-btn");
-  const hint = document.querySelector("#update-hint");
-  const versionEl = document.querySelector("#app-version");
-  if (versionEl) versionEl.textContent = appVersion || "-";
-  if (!btn || !hint) return;
-  btn.textContent = updateChecking ? "检查中…" : (pendingUpdate ? "打开下载页" : "检查更新");
+  if (!btn) return;
+  const toggle = document.querySelector("#github-update-notifications");
+  const enabled = state.settings.githubUpdateNotifications !== false;
+  toggle.classList.toggle("on", enabled);
+  toggle.setAttribute("aria-pressed", String(enabled));
+  toggle.disabled = savingUpdatePreference;
+  document.querySelector("#app-version").textContent = appVersion || "—";
+  btn.textContent = updateChecking ? "检查中…" : "检查更新";
   btn.disabled = updateChecking;
-  btn.dataset.action = pendingUpdate ? "open" : "check";
+  const settings = document.querySelector("#settings-btn");
+  const badge = document.querySelector("#update-badge");
+  settings.classList.toggle("has-update", !!pendingUpdate);
+  settings.title = pendingUpdate ? "设置 · 有新版本 " + pendingUpdate.latest : "设置";
+  badge.hidden = !pendingUpdate;
+  badge.textContent = pendingUpdate ? "新版 " + pendingUpdate.latest : "";
+  const link = document.querySelector("#release-page-btn");
+  link.textContent = pendingUpdate ? "下载新版" : "查看发布页";
+  link.classList.toggle("available", !!pendingUpdate);
+  const hint = document.querySelector("#update-hint");
   hint.textContent = updateHint;
+  hint.hidden = !updateHint;
+  const notes = document.querySelector("#release-notes");
+  // Release 说明来自外部，只展示纯文本。
+  notes.textContent = pendingUpdate?.notes?.trim() || "";
+  notes.hidden = !notes.textContent;
+  if (state.settingsOpen && btn.offsetHeight) resizeForSettings();
 }
 
-async function resolveAppVersion() {
-  if (appVersion) return;
-  try {
-    // getVersion 返回 Promise，不 await 就把一个 Promise 写进文本里了。
-    appVersion = (await window.__TAURI__?.app?.getVersion?.()) || "";
-  } catch (err) {
-    /* 浏览器预览里没有这个 API，留占位符 */
-  }
+function showUpdateResult(info, manual) {
+  updateSeq++;
+  if (info?.current) appVersion = info.current;
+  pendingUpdate = isStableUpdate(info?.latest, info?.current) ? info : null;
+  if (pendingUpdate) updateHint = "发现新版本 " + pendingUpdate.latest;
+  else if (manual) updateHint = info ? "已是最新版本" : "DDR-DR/Glance 暂无正式版本";
+  else updateHint = "";
   renderUpdateRow();
 }
 
-async function runUpdateCheck({ silent = false } = {}) {
-  const seq = ++updateSeq;
-  const isCurrent = () => seq === updateSeq;
+async function runUpdateCheck() {
+  if (updateChecking) return;
+  updateSeq++;
   updateChecking = true;
-  if (!silent) updateHint = "";
+  updateHint = "";
   renderUpdateRow();
-
-  let info = null;
   try {
-    info = await invoke("check_update");
+    showUpdateResult(await invoke("check_update"), true);
   } catch (err) {
-    if (!isCurrent()) return;
+    updateHint = String(err || "检查失败，请稍后再试");
+  } finally {
     updateChecking = false;
-    if (!silent) updateHint = "检查失败，稍后再试";
     renderUpdateRow();
-    return;
   }
-  if (!isCurrent()) return;
+}
 
-  updateChecking = false;
-  if (info && info.current) appVersion = info.current;
-  if (info && isNewerVersion(info.latest, info.current)) {
-    pendingUpdate = info;
-    // 静默那次也要把「有新版本」写在提示里：这行本来就是给用户看的。
-    updateHint = "有新版本 " + info.latest;
-  } else {
-    pendingUpdate = null;
-    if (!silent) updateHint = info ? "已是最新" : "查不到，稍后再试";
-  }
+async function toggleUpdateNotifications() {
+  if (savingUpdatePreference) return;
+  const before = state.settings.githubUpdateNotifications !== false;
+  savingUpdatePreference = true;
+  state.settings.githubUpdateNotifications = !before;
+  updateSeq++;
   renderUpdateRow();
+  try {
+    await saveSettings();
+    if (before) {
+      pendingUpdate = null;
+      updateHint = "";
+    }
+  } catch (err) {
+    state.settings.githubUpdateNotifications = before;
+    updateHint = "更新提醒设置未保存，" + String(err);
+  } finally {
+    savingUpdatePreference = false;
+    renderUpdateRow();
+  }
 }
 
 function bindUpdateRow() {
-  const btn = document.querySelector("#check-update-btn");
-  if (!btn) return;
-  btn.addEventListener("click", e => {
-    e.stopPropagation();
-    if (e.currentTarget.dataset.action === "open") {
-      invoke("open_release_page").catch(() => {});
-      return;
+  document.querySelector("#github-update-notifications").addEventListener("click", toggleUpdateNotifications);
+  document.querySelector("#check-update-btn").addEventListener("click", runUpdateCheck);
+  document.querySelector("#release-page-btn").addEventListener("click", async () => {
+    try {
+      await invoke("open_release_page");
+    } catch {
+      updateHint = "无法打开发布页，请在浏览器访问 github.com/DDR-DR/Glance/releases";
+      renderUpdateRow();
     }
-    if (!updateChecking) runUpdateCheck();
   });
-  // renderMain() 会整块换掉 innerHTML，所以每次重渲染都要把状态补回新节点，
-  // 而不是等下一次检查才把「打开下载页」显示出来。
   renderUpdateRow();
-  resolveAppVersion();
-  if (!silentUpdateStarted) {
-    silentUpdateStarted = true;
-    runUpdateCheck({ silent: true });
+  if (!appVersion) {
+    window.__TAURI__?.app?.getVersion?.().then(version => {
+      appVersion = version;
+      renderUpdateRow();
+    }).catch(() => {});
+  }
+  // 启动检查可能在事件监听注册前完成，缓存不能覆盖后来的手动结果。
+  if (state.settings.githubUpdateNotifications !== false && updateSeq === 0) {
+    invoke("cached_update").then(info => {
+      if (info && updateSeq === 0) showUpdateResult(info, false);
+    }).catch(() => {});
   }
 }
 
@@ -636,6 +657,11 @@ async function bindMainListeners() {
     state.listenersBound = true;
     return;
   }
+  await listen("updates:checked", ({ payload }) => {
+    if (state.settings?.githubUpdateNotifications !== false && !updateChecking) {
+      showUpdateResult(payload, false);
+    }
+  });
   await listen("workflow:state", (event) => {
     const p = event.payload || {};
     state.loading = Boolean(p.busy);
@@ -752,7 +778,7 @@ function renderMain() {
         </div>
         <div class="settings-section">
           <button class="section-header" id="sec-general-toggle" type="button">
-            <span class="section-arrow">▸</span> 通用设置
+            <span class="section-arrow">▸</span> 通用设置 <span id="update-badge" hidden></span>
           </button>
           <div class="section-body" id="sec-general-body" style="display:none">
             <div class="settings-row">
@@ -761,14 +787,22 @@ function renderMain() {
             </div>
             ${shortcutRows.map(shortcutMarkup).join("")}
             <div id="shortcut-notice" role="alert" class="settings-notice" hidden></div>
-            <div class="settings-row">
-              <span class="settings-label">版本</span>
+            <div class="settings-row github-update-row">
+              <div>
+                <div class="settings-label">GitHub 更新提醒</div>
+                <div class="settings-hint" id="github-update-source">DDR-DR/Glance · 启动时及每 6 小时检查正式版</div>
+              </div>
+              <button type="button" class="toggle" id="github-update-notifications" aria-label="GitHub 更新提醒" aria-describedby="github-update-source"></button>
+            </div>
+            <div class="settings-row version-row">
+              <span class="settings-label">当前版本 <span id="app-version">—</span></span>
               <div class="update-row">
-                <span class="settings-hint" id="app-version">-</span>
                 <button type="button" class="update-btn" id="check-update-btn">检查更新</button>
-                <span class="settings-hint" id="update-hint"></span>
+                <button type="button" class="update-btn" id="release-page-btn">查看发布页</button>
               </div>
             </div>
+            <div class="settings-hint" role="status" id="update-hint" hidden></div>
+            <div id="release-notes" hidden></div>
           </div>
         </div>
         <div class="settings-section" id="llm-settings" style="${state.settings.textTranslateEngine === "llm" ? "" : "display:none"}">

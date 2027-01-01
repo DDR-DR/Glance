@@ -197,6 +197,9 @@ pub async fn save(
         return Err(err);
     }
     *state.settings.write().await = settings.clone();
+    if old.github_update_notifications != settings.github_update_notifications {
+        crate::updates::set_enabled(app, settings.github_update_notifications);
+    }
     if old.autostart != settings.autostart {
         crate::commands::apply_autostart(app, settings.autostart);
     }

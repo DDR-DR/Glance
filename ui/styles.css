@@ -537,7 +537,50 @@ body.capture-preparing *::after {
   font-weight: 400;
   color: var(--text-sub);
 }
-/* 更新行：当前版本 + 一个按钮（查到新版时变成「打开下载页」）。 */
+/* 自有仓库发布提醒 */
+.settings-btn.has-update { position: relative; }
+.settings-btn.has-update::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 7px;
+  height: 7px;
+  background: #df530b;
+  border-radius: 50%;
+}
+#update-badge {
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: #774700;
+  background: #fff2bf;
+}
+.github-update-row {
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--bg-app);
+}
+.github-update-row .toggle { flex-shrink: 0; }
+#github-update-source { margin-top: 3px; line-height: 1.5; }
+.version-row { flex-wrap: wrap; gap: 8px; }
+#app-version { color: var(--text-sub); font-variant-numeric: tabular-nums; }
+.update-row .update-btn { background: var(--bg-app); padding: 5px 9px; }
+.update-row .update-btn:hover { color: var(--text-main); }
+.update-row .update-btn.available { background: var(--accent); }
+#update-hint { overflow-wrap: anywhere; color: var(--text-main); }
+#release-notes {
+  font-size: 12px;
+  line-height: 1.55;
+  background: var(--bg-app);
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  max-height: 108px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .update-row {
   display: flex;
   align-items: center;
